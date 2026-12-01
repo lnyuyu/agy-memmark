@@ -1,64 +1,138 @@
-# agy-memmark
+<div align="center">
+  <h1>agy-memmark</h1>
+  <p><strong>面向项目与分支的纯本地 Markdown 跨会话记忆插件 —— 支持 Antigravity、Codex CLI、Claude Code 与自研 Agent 共享同一套透明笔记。</strong></p>
+  <p>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="LICENSE">MIT 许可</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/node-%3E%3D20-2ea043?style=flat-square" alt="Node >= 20" />
+    <img src="https://img.shields.io/badge/runtime_deps-0-389BFF?style=flat-square" alt="零运行时依赖" />
+    <img src="https://img.shields.io/badge/storage-plain_Markdown-6366f1?style=flat-square" alt="纯本地 Markdown" />
+    <img src="https://img.shields.io/badge/license-MIT-C83B78?style=flat-square" alt="MIT License" />
+  </p>
+</div>
 
-[English](README.md)
+---
 
-下载并解压发布包，或克隆仓库，在目录中运行：
+**Memmark** 把跨会话反复用到的项目取舍、常见纠偏与长线分支交接保存在本机透明的 `.md` 文件里，不引入数据库、常驻守护进程或额外 MCP 服务开销。
+
+- **三层清晰隔离**：按全局偏好（`global/`）、单项目决定（`projects/<slot>/`）与当前分支便签（`branches/`）分层存放，不同仓库互不串味。
+- **启动零副作用只读快照**：`SessionStart` 与 `snapshot` 仅在开局注入一次裁剪后的 UTF-8 摘要，不建空目录、不改注册表、不抢写锁，尽量保持稳定提示前缀以利缓存命中。
+- **跨工作区精准放行闸门**：`PreToolUse` 仅对允许范围内（`global/` 与当前绑定项目槽位）合规的 `.md` 原生读写返回自动放行；普通工作区文件交回宿主默认策略，受控树内的越界路径直接拦截。
+- **并发原子写与巡检工具**：内置带 SHA-256 修订校验与目录锁的 `save`、孤卡与断链巡检 `doctor`、分支归档 `archive`，以及支持先预览后落盘的 `import-claude`。
+
+## 快速安装
+
+需要 **Node.js 20+**（新环境建议使用仍在维护期的 LTS；包内已附预构建 CLI，零运行时 npm 依赖）。克隆仓库或解压发布包后运行：
 
 ```sh
 node scripts/install.mjs
 ```
 
-需要 Node.js 20 或更高版本，新安装建议选仍受支持的 LTS。包内已有可直接运行的 CLI，安装无需编译或下载 npm 依赖。在 Antigravity 已安装插件中启用 **agy-memmark**，再开一个新会话。卸载时从源码或发布包运行 `node scripts/install.mjs --uninstall`。安装器按清单移除程序文件，保留记忆、配置、备份和用户额外放入的文件。
+随后在 Antigravity「已安装插件」中启用 **agy-memmark**，新开一个会话即可生效。
 
-在允许写入的协作中，遇到会重复用到的纠偏、代码解释不了的取舍或影响下次接手的分支节点，Agent 可主动更新主题卡和索引。两步都成功后顺口说明记下了什么。只读审查、普通问答和一次性修复无需建卡。
+卸载时在源码或发布包目录执行 `node scripts/install.mjs --uninstall`：安装器仅按清单移除插件程序文件，完整保留你的记忆文件、配置、备份与额外放入的个人文件。
 
-## 文件放在哪里
+## 目录结构与卡片示例
+
+```text
+~/.gemini/memory/                     # 默认 storeRoot（可自定义指向 Obsidian 等目录）
+├── registry.json                     # 本地路径 / Git 远端 -> 项目槽位绑定表
+├── global/
+│   ├── MEMORY.md                     # 跨项目个人偏好单行索引
+│   └── workflow-style.md             # 独立主题卡
+└── projects/
+    └── my-app/
+        ├── MEMORY.md                 # 当前项目核心决定单行索引
+        ├── decisions/
+        │   └── offline-cache.md      # 按需读取的独立主题卡
+        ├── branches/
+        │   └── feat--sync.md         # 当前分支进度与交接便签
+        └── archive/                  # 已完成分支归档
+```
+
+每张主题卡都是带精简 YAML 头部的标准 Markdown 文件，并在同目录 `MEMORY.md` 维护一行相对链接：
+
+```markdown
+---
+name: offline-cache
+description: 上游超时时保留最近一次成功响应
+type: project
+---
+离线客户端在请求失败时继续读取最近一次成功载荷，不清空本地状态。
+适用于 `src/sync/` 下的同步接口。
+```
+
+```markdown
+- [离线缓存](decisions/offline-cache.md) — 请求失败时保留上次成功响应。
+```
+
+在可写会话中，遇到会改变后续决策的纠偏、源码本身看不出的取舍理由或分支交接节点时，Agent 会主动更新主题卡与同级 `MEMORY.md` 索引，并在两步都成功后简短告知；只读审查、普通问答与一次性小修不会改动笔记。
+
+## 加载范围与配置说明
 
 | 位置 | 用途 |
 | --- | --- |
-| `~/.gemini/config/plugins/agy-memmark/` | 插件程序、AGY hooks、规则和技能 |
-| `~/.gemini/cache/agy-memmark/config.json` | 可选的用户配置 |
-| `~/.gemini/memory/` | 各宿主使用同一 CLI 时的默认记忆根 |
+| `~/.gemini/config/plugins/agy-memmark/` | 已安装的插件运行时、AGY hooks、规则与技能 |
+| `~/.gemini/cache/agy-memmark/config.json` | 可选的用户自定义配置 |
+| `~/.gemini/memory/` | 各宿主共用 CLI 时的默认记忆根目录 |
 | `global/MEMORY.md` | 全局偏好索引 |
-| `projects/<slot>/MEMORY.md` | 当前项目决定索引 |
+| `projects/<slot>/MEMORY.md` | 当前解析项目的决定索引 |
 | `projects/<slot>/branches/` | 按实际分支名区分的分支便签 |
-| `registry.json` | 项目绑定，包含本地路径、远端标识等信息 |
+| `registry.json` | 项目绑定表（记录本地路径与远端仓库标识） |
 
-启动时只加载全局索引、项目索引与当前分支便签。标题区可能列出其他分支文件名，独立主题卡按需打开。快照中的文字与本机路径会进入所接入模型的上下文。只在可信、具有相同数据访问权限的宿主和工作区之间共享，记忆中的文字仅是历史资料。
+会话启动时只读取全局索引、当前项目索引与当前分支便签（标题区可能列出同项目其他分支文件名，具体主题卡按需读取）。快照中的文字与本机路径会进入模型上下文——仅在可信且具备同等数据访问权限的宿主与工作区之间共享，记忆内容仅作历史参考资料。
 
-AGY 每个新会话注入一次。快照移除文件开头完整的 YAML 元数据以及代码外的 HTML 注释，按 UTF-8 字节和行数裁剪。会话期间保存的修改留给下一次快照或显式读取。这能减少对稳定提示前缀的改动，实际缓存命中取决于宿主与模型服务。
+每个新会话仅注入一次固定快照：自动剥离文件开头闭合的 YAML 元数据与代码块外的 HTML 注释，并按 UTF-8 字节数与行数上限裁剪。会话中途新保存的内容将在下次新开会话或显式读文件时可见。
 
-自定义存储时，在上表的配置文件中填写已经存在的绝对目录。例如：
+### 自定义存储路径与环境变量
+
+若希望把记忆放在已有的绝对路径（例如本地库目录），创建 `~/.gemini/cache/agy-memmark/config.json`：
 
 ```json
-{"storeRoot":"D:/notes/memory","maxBytes":12288,"maxLines":160,"autoApprove":true}
+{
+  "storeRoot": "D:/notes/memory",
+  "maxBytes": 12288,
+  "maxLines": 160,
+  "autoApprove": true
+}
 ```
 
-优先读取 `AGY_MEMMARK_ROOT` 和 `AGY_MEMMARK_AUTO_APPROVE`，其次读取对应旧名 `AGY_MEMORY_*` 环境变量，再取新名配置文件。开关接受 true/false 或 1/0。显式根不可用时本次读取或写入中止；默认根可由首次获准的保存创建。公共安装器只管理新名插件。
+请填写当前系统的原生绝对路径。优先级顺序为：`AGY_MEMMARK_ROOT` / `AGY_MEMMARK_AUTO_APPROVE` > 旧名 `AGY_MEMORY_*` 环境变量 > `config.json`（布尔开关支持 `true`/`false` 或 `1`/`0`）。显式指定的根目录不可用时当次读写中止；默认 `~/.gemini/memory` 目录可在首次获准保存时自动创建。
 
-AGY 只对经校验、位于允许范围的原生 Markdown 操作请求自动批准，仍遵循宿主的显式规则。普通源码操作交回宿主。门卫启用时，受控树中不安全的路径会被拒绝。保持记忆目录由本机用户独占。安装副本的 hooks 使用安装时 Node 的绝对路径，更换 Node 位置后重新安装。Marketplace 直接加载的便携清单依赖宿主 PATH，首次解析 Git 远端也可能需要该 PATH 中有 Git。
+### 权限闸门与环境说明
 
-## 接入其他 Agent
+AGY 仅对经校验且位于允许范围（`global/` 与当前项目槽位）内的原生 Markdown 读写返回自动批准，并始终服从宿主的显式用户规则；普通工作区源码操作原样交回宿主；受控目录内的不安全路径在门卫启用时会被拒绝。请确保记忆目录归本机当前用户独占。通过 `install.mjs` 安装的副本会把当前 Node 绝对路径写入 `hooks.json`，迁移 Node 安装位置后重新执行一次安装即可；通过 Marketplace 直接加载时依赖宿主 `PATH` 中的 `node` 与首次解析远端所需的 `git`。
 
-在分发目录运行 `node dist/cli.mjs snapshot <工作区绝对路径>`，也可直接使用已安装 CLI 的绝对路径。stdout 只有预算内的 UTF-8 文本。没有可读记忆时返回零字节；离线和超时也以零字节、退出码 0 结束，简短原因在 stderr。参数错误返回非零。快照和 AGY SessionStart 都不会创建目录、注册别名或申请写锁。
+## 接入其他 Agent 共享记忆
 
-**dsh 和自研 Node 宿主**可以在新会话开始时传入实际工作区，将返回值作为历史上下文追加到稳定指令之后：
+执行 `node dist/cli.mjs snapshot <工作区绝对路径>`（或调用 `~/.gemini/config/plugins/agy-memmark/dist/cli.mjs`）。标准输出仅为预算内的纯 UTF-8 文本；无可读内容、存储离线或超时均以零字节、退出码 `0` 结束（诊断信息写入 `stderr`），参数错误返回非零退出码。
+
+### `dsh` 或自研 Node 宿主
+
+在新会话启动时传入真实工作区路径，将非空输出作为历史上下文追加到稳定指令之后：
 
 ```js
 import { spawnSync } from "node:child_process";
+
 const r = spawnSync(process.execPath, [installedCli, "snapshot", workspace], {
-  encoding: "utf8", timeout: 4500, windowsHide: true
+  encoding: "utf8",
+  timeout: 4500,
+  windowsHide: true,
 });
 if (r.status === 0 && r.stdout) context.push(r.stdout);
 ```
 
-**Codex CLI 和 Claude Code** 可共用一个启动适配器。将下面内容保存在自己管理的 `memmark-start.mjs` 中，从事件读取当前工作区：
+### Codex CLI 与 Claude Code
+
+将以下启动适配器保存为你自己管理的 `memmark-start.mjs`：
 
 ```js
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+
 try {
   const { cwd } = JSON.parse(readFileSync(0, "utf8"));
   if (typeof cwd === "string" && path.isAbsolute(cwd)) {
@@ -66,49 +140,76 @@ try {
     const r = spawnSync(process.execPath, [cli, "snapshot", cwd], { encoding: "utf8", timeout: 4500 });
     if (r.status === 0) process.stdout.write(r.stdout);
   }
-} catch { /* 宿主继续启动 */ }
+} catch {
+  /* 宿主继续正常启动 */
+}
 ```
 
-把以下配置合入 Codex 的 `~/.codex/hooks.json` 或 Claude Code 的 `~/.claude/settings.json`。将示例命令替换为本机实际路径，并按宿主使用的 shell 处理引号。匹配 `startup` 可避免会话恢复或压缩时重复注入。
+把下面配置合入 Codex 的 `~/.codex/hooks.json` 或 Claude Code 的 `~/.claude/settings.json`（将路径替换为本机实际绝对路径，匹配 `startup` 可避免恢复或压缩会话时重复注入）：
 
 ```json
-{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"node /absolute/path/memmark-start.mjs"}]}]}}
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [{ "type": "command", "command": "node /absolute/path/memmark-start.mjs" }]
+      }
+    ]
+  }
+}
 ```
 
-如需主动保存，将[记忆规则](rules/AGENTS.md)纳入该宿主的可信指令，写入仍使用自己的权限。只挂快照即可获得只读接入。[Codex hooks](https://developers.openai.com/codex/hooks) · [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+仅挂载快照时为纯只读接入；如需让该宿主也主动沉淀记忆，将 [rules/AGENTS.md](rules/AGENTS.md) 纳入其可信指令并使用宿主自身的写权限即可。参考文档：[Codex hooks](https://developers.openai.com/codex/hooks) · [Claude Code hooks](https://code.claude.com/docs/en/hooks)。
 
-## 保存、导入与维护
+## 命令行与日常维护
 
-下列命令均接在 `node dist/cli.mjs` 后：
+所有子命令均通过 `node dist/cli.mjs <command>` 调用：
 
 | 命令 | 用途 |
 | --- | --- |
-| `status [workspace]` | 查看生效配置、身份，以及绝对路径 `globalIndex`、`projectIndex`、`branchNote`。不可用路径为 null。 |
-| `resolve [workspace]` | 查看槽位、身份依据和候选。归属冲突时暂停项目上下文。 |
-| `save [workspace]` | 从 stdin 读取 JSON，在同一把锁下检查卡片修订、保存卡与索引、登记项目。 |
-| `link SLOT [workspace]` | 将经确认的工作区绑定到已有内容的槽位，沿用其名称。 |
-| `doctor` | 检查本地索引链接、孤卡、注册表与残留锁，单独报告 wiki 链接警告。 |
-| `archive BRANCH [workspace]` | 将已完成分支的便签归档并更新索引。 |
+| `status [workspace]` | 查看生效配置、身份依据及 `globalIndex`、`projectIndex`、`branchNote` 绝对路径（不可用为 `null`）。 |
+| `resolve [workspace]` | 查看项目槽位、身份证据与候选列表；归属冲突时自动暂停项目上下文。 |
+| `save [workspace]` | 从 `stdin` 读取 JSON，在同一把目录锁下校验修订、写入卡片与索引并登记项目绑定。 |
+| `link SLOT [workspace]` | 将工作区显式绑定到已存在的项目槽位并沿用其名称。 |
+| `doctor` | 巡检索引断链、孤立卡片、`registry.json` 与残留锁（双链 wiki 语法单独提示警告）。 |
+| `archive BRANCH [workspace]` | 将已完结分支便签移入 `projects/<slot>/archive/` 并同步更新索引。 |
+| `import-claude --from DIR --workspace DIR [--apply]` | 预览（加 `--apply` 正式执行）将私人 Claude Code 项目记忆导入 `projects/<slot>/claude-import/notes/`。 |
 
-多个写方共同使用 `save` 时，stdin 传一个 JSON 对象，例如：
+### 并发安全保存（`save`）
+
+多写方协作时通过 `stdin` 传入单个 JSON 对象（新建填 `expected: "new"`，修改已有卡片填此前读取原始文件字节的 SHA-256；卡片路径使用可移植小写文件名）：
 
 ```json
-{"scope":"project","card":"decisions/offline.md","title":"离线缓存","summary":"请求失败时保留上次响应。","expected":"new","content":"---\nname: offline\ndescription: 保留上次响应\ntype: project\n---\n离线客户仍须读取最近一次成功响应。\n"}
+{
+  "scope": "project",
+  "card": "decisions/offline.md",
+  "title": "离线缓存",
+  "summary": "请求失败时保留上次响应。",
+  "expected": "new",
+  "content": "---\nname: offline\ndescription: 保留上次响应\ntype: project\n---\n离线客户仍须读取最近一次成功响应。\n"
+}
 ```
 
-新卡用 `expected: "new"`，编辑已有卡时填写之前读取的原始文件字节的 SHA-256。成功响应包含新修订值。文件名使用可移植的小写字符。共用写入口的参与方可合并并发索引更新，直接使用宿主文件工具时应匹配旧文本，冲突后重读。若卡已写成但索引失败，如实说明，重读后修复缺失链接，或重试完全相同的保存。恢复残留锁前先确认没有活跃写方。CLI 也须遵循本轮写权限。
+### 从 Claude Code 导入历史记忆
 
-预览从一个明确选定的 Claude Code 私人项目目录导入：
+先执行无副作用预览：
 
 ```sh
 node dist/cli.mjs import-claude --from "/absolute/source/memory" --workspace "/absolute/project"
 ```
 
-核对来源、目标槽位、文件数、跳过项与冲突后，原命令加 `--apply` 才写入。普通 UTF-8 Markdown 保存在目标项目的 `claude-import/notes/`，项目索引只增加一个入口。内容相同可重跑，同路径内容不同会中止。请给出真正的项目工作区；编码后的目录名无法可靠反推仓库。团队资料需有意识地单独选取，共享前确认各宿主都可以读取这些内容。
+核对输出的来源、目标槽位、文件清单、跳过项与冲突后，追加 `--apply` 正式复制，并在项目索引中添加单行入口。相同内容支持幂等重跑，同名异文会安全中止。请显式传入真实项目 `--workspace`（编码后的目录名无法可靠反推原仓库）。
 
-## 贡献与验证
+## 开发与验证
 
-先运行 `npm ci`，再运行 `npm test` 完成类型检查、构建和单测。验证开箱安装时，在安装开发依赖之前运行 `node --test test/install.test.mjs`。使用 AGY CLI 分别对源码和安装目录执行 `agy plugin validate --strict <目录>`。CI 覆盖 Windows、Linux、macOS，分别使用 Node 20 和当前 LTS。
+```sh
+npm ci
+npm test
+```
 
-[MIT 许可](LICENSE) · [lnyuyu](https://github.com/lnyuyu)
+若需验证零依赖开箱安装，可在安装开发依赖前直接运行 `node --test test/install.test.mjs`。装有 AGY CLI 时，可分别对仓库根目录与安装目录运行 `agy plugin validate --strict <目录>`。GitHub Actions CI 在 Windows、Linux、macOS 上覆盖 Node 20 与当前 LTS。
 
+## 开源许可
+
+[MIT 许可](LICENSE) © [lnyuyu](https://github.com/lnyuyu)

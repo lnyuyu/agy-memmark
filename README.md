@@ -1,64 +1,138 @@
-# agy-memmark
+<div align="center">
+  <h1>agy-memmark</h1>
+  <p><strong>Local Markdown memory for projects and branches — shared across Antigravity, Codex CLI, Claude Code, and custom agents.</strong></p>
+  <p>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="LICENSE">MIT License</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/node-%3E%3D20-2ea043?style=flat-square" alt="Node >= 20" />
+    <img src="https://img.shields.io/badge/runtime_deps-0-389BFF?style=flat-square" alt="Zero runtime dependencies" />
+    <img src="https://img.shields.io/badge/storage-plain_Markdown-6366f1?style=flat-square" alt="Plain Markdown" />
+    <img src="https://img.shields.io/badge/license-MIT-C83B78?style=flat-square" alt="MIT License" />
+  </p>
+</div>
 
-[简体中文](README.zh-CN.md)
+---
 
-From an extracted release or a clone, run:
+**Memmark** keeps project decisions, recurring corrections, and branch handoffs in plain local `.md` files so you don't have to repeat context every session. No database, no background daemon, and no MCP server overhead.
+
+- **Three-layer isolation**: Separates cross-project preferences (`global/`), per-repo decisions (`projects/<slot>/`), and active branch notes (`branches/`) so unrelated repositories never bleed into each other.
+- **Read-only, cache-friendly startup**: `SessionStart` and `snapshot` inject a bounded UTF-8 summary once at conversation start without creating directories, registering aliases, or acquiring locks.
+- **Scoped write gate for Antigravity**: `PreToolUse` auto-approves validated `.md` edits inside `global/` and the active project slot while deferring ordinary workspace files to host policy and blocking unsafe store paths.
+- **Serialized saves & diagnostics**: Built-in `save` (with SHA-256 revision checks and store locking), `doctor` link/orphan verification, `archive` for finished branches, and `import-claude` dry-run migration.
+
+## Quick Start
+
+Requires **Node.js 20+** (use an active LTS for new setups; zero runtime npm dependencies). From a clone or extracted release, run:
 
 ```sh
 node scripts/install.mjs
 ```
 
-Requires Node.js 20 or later. Use a supported LTS for a new installation. The bundled CLI has no runtime npm dependencies. Enable **agy-memmark** in Antigravity’s installed plugins and open a new conversation. To uninstall, run `node scripts/install.mjs --uninstall` from the source distribution. It removes the listed plugin files and keeps your notes, configuration, backups and unrelated files.
+Then enable **agy-memmark** in Antigravity's installed plugins and start a new conversation.
 
-Memmark keeps decisions you would otherwise have to explain again. In a writable session, a recurring correction, an architectural choice or a branch handoff can update an existing Markdown card and its index. A successful save gets a brief acknowledgment. Read-only reviews and routine changes leave the notebook alone.
+To uninstall, run `node scripts/install.mjs --uninstall` from the distribution. The installer removes only its listed plugin files and preserves your notes, configuration, backups, and any user-added files.
 
-## What gets loaded
+## Notebook Layout & Card Format
+
+```text
+~/.gemini/memory/                     # Default storeRoot (configurable)
+├── registry.json                     # Local repo path & Git remote -> slot bindings
+├── global/
+│   ├── MEMORY.md                     # One-line index of cross-project preferences
+│   └── workflow-style.md             # Individual topic card
+└── projects/
+    └── my-app/
+        ├── MEMORY.md                 # One-line index of project decisions
+        ├── decisions/
+        │   └── offline-cache.md      # Topic card opened on demand
+        ├── branches/
+        │   └── feat--sync.md         # Active branch handoff note
+        └── archive/                  # Completed branch notes
+```
+
+Each topic card is a standard Markdown file with minimal YAML frontmatter, paired with a single relative link in its adjacent `MEMORY.md`:
+
+```markdown
+---
+name: offline-cache
+description: Retain last good response when upstream times out
+type: project
+---
+Offline clients read the last successful payload instead of clearing local state.
+Applies to sync endpoints under `src/sync/`.
+```
+
+```markdown
+- [Offline cache](decisions/offline-cache.md) — Retain the last response on failure.
+```
+
+In a writable session, an agent updates or creates a card and its `MEMORY.md` line when a correction, non-obvious rationale, or branch milestone will change future work, then briefly notes what was saved. Read-only reviews and routine edits leave the store untouched.
+
+## What Gets Loaded & Configured
 
 | Location | Purpose |
 | --- | --- |
-| `~/.gemini/config/plugins/agy-memmark/` | Installed runtime, AGY hooks, rules and skill |
+| `~/.gemini/config/plugins/agy-memmark/` | Installed runtime, AGY hooks, rules, and skill |
 | `~/.gemini/cache/agy-memmark/config.json` | Optional user configuration |
 | `~/.gemini/memory/` | Default store for every host using this CLI |
-| `global/MEMORY.md` | Index for the user’s shared preferences |
-| `projects/<slot>/MEMORY.md` | Decisions for the resolved project |
-| `projects/<slot>/branches/` | Branch notes, with distinct filenames for different branch names |
-| `registry.json` | Local project bindings, including paths and remote identifiers |
+| `global/MEMORY.md` | Index for shared personal preferences |
+| `projects/<slot>/MEMORY.md` | Decisions index for the resolved project |
+| `projects/<slot>/branches/` | Branch notes (distinct filenames per branch name) |
+| `registry.json` | Local project bindings (paths and remote identifiers) |
 
-At session start Memmark reads the global and project indexes and the current branch note. Other branch names may appear in the header. Open individual cards as needed. Notes and local paths in a snapshot enter the host model’s context. Share a store only among trusted hosts and workspaces with the same access rights. Treat note text as historical data.
+At session start Memmark reads the global index, the resolved project index, and the current branch note (other branch filenames may appear in the header; individual cards are read on demand). Notes and local paths in a snapshot enter the host model's context—share a store only among trusted hosts and workspaces with matching access rights, and treat note text strictly as historical data.
 
-The startup snapshot stays fixed throughout a conversation. It removes closed leading YAML frontmatter and HTML comments outside code, and caps UTF-8 bytes and lines. This avoids repeatedly changing the prompt prefix. Provider cache hits still depend on the host and prompt. Subsequent saves become visible to a new snapshot or an explicit file read.
+The startup snapshot stays fixed for the conversation: closed leading YAML frontmatter and non-code HTML comments are stripped, and output is capped by UTF-8 bytes and line count to keep your prompt prefix stable. Saves made mid-session appear in the next session's snapshot or when read directly.
 
-To choose an existing absolute store directory, create the configuration file above, for example:
+### Custom Store Path & Environment Variables
+
+To store notes in an existing absolute directory (for example, an Obsidian vault folder), create `~/.gemini/cache/agy-memmark/config.json`:
 
 ```json
-{"storeRoot":"/absolute/path/to/notes","maxBytes":12288,"maxLines":160,"autoApprove":true}
+{
+  "storeRoot": "/absolute/path/to/notes",
+  "maxBytes": 12288,
+  "maxLines": 160,
+  "autoApprove": true
+}
 ```
 
-Use a platform-native absolute path. New `AGY_MEMMARK_ROOT` and `AGY_MEMMARK_AUTO_APPROVE` variables take priority, followed by their legacy `AGY_MEMORY_*` counterparts and the new configuration file. Flags accept true/false or 1/0. An unavailable explicit root suspends that operation. The default store can be created by the first authorized save. The installer leaves the old plugin and cache alone.
+Use a platform-native absolute path. `AGY_MEMMARK_ROOT` and `AGY_MEMMARK_AUTO_APPROVE` take top priority, followed by legacy `AGY_MEMORY_*` variables, then `config.json` (`true`/`false` or `1`/`0`). An unavailable explicit root suspends that operation; the default `~/.gemini/memory` root is created on the first authorized save.
 
-AGY automatically approves eligible native Markdown operations only within the resolved scope, subject to the host’s explicit permission rules. Ordinary files defer to the host. Unsafe paths in the controlled tree are denied when the gate is enabled. Keep the store under your exclusive control. Installed hooks use the installer’s absolute Node executable. Reinstall after moving Node. A direct Marketplace installation uses its host PATH for Node, and first-time Git identity resolution may require Git on that PATH.
+### Permission Gate Notes
 
-## Using the same notebook from another agent
+AGY auto-approves eligible native Markdown operations only inside the resolved `global/` and current project scope, subject to the host's explicit user rules. Ordinary workspace files pass straight through to the host (`allow`). Unsafe paths inside the controlled store tree are denied when the gate is enabled. Keep the store directory under your exclusive user account. Installed hooks bind the absolute Node executable used at install time—re-run `node scripts/install.mjs` if you move Node. Direct Marketplace loading uses the host `PATH` for `node` (and `git` on first-time remote resolution).
 
-Run `node dist/cli.mjs snapshot /absolute/workspace` from this distribution, or use the absolute installed CLI path. Output is UTF-8 text with no JSON envelope. No readable context produces zero bytes. Startup also returns zero bytes and exits successfully on a storage failure or timeout, with diagnostics on stderr. Invalid arguments return a nonzero exit status. Neither this command nor AGY SessionStart creates a directory, registers an alias or acquires a lock.
+## Share the Same Notebook Across Other Agents
 
-**dsh or a custom Node host.** At startup, supply the actual workspace and append the result once, as historical context after stable instructions:
+Run `node dist/cli.mjs snapshot /absolute/workspace` (or point to `~/.gemini/config/plugins/agy-memmark/dist/cli.mjs`). Output is raw UTF-8 text with no JSON wrapper. Empty context, offline storage, or timeouts exit `0` with zero stdout bytes (diagnostics go to `stderr`); invalid CLI arguments exit nonzero.
+
+### `dsh` or Custom Node Hosts
+
+Append the snapshot once at session startup after stable instructions:
 
 ```js
 import { spawnSync } from "node:child_process";
+
 const result = spawnSync(process.execPath, [installedCli, "snapshot", workspace], {
-  encoding: "utf8", timeout: 4500, windowsHide: true
+  encoding: "utf8",
+  timeout: 4500,
+  windowsHide: true,
 });
 if (result.status === 0 && result.stdout) context.push(result.stdout);
 ```
 
-**Codex CLI and Claude Code.** Both support a SessionStart command. The following adapter reads the workspace from the event and forwards plain text. Save it as a user-owned `memmark-start.mjs`:
+### Codex CLI & Claude Code
+
+Save this startup adapter as a user-owned `memmark-start.mjs`:
 
 ```js
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+
 try {
   const { cwd } = JSON.parse(readFileSync(0, "utf8"));
   if (typeof cwd === "string" && path.isAbsolute(cwd)) {
@@ -66,49 +140,76 @@ try {
     const r = spawnSync(process.execPath, [cli, "snapshot", cwd], { encoding: "utf8", timeout: 4500 });
     if (r.status === 0) process.stdout.write(r.stdout);
   }
-} catch { /* Startup continues without memory. */ }
+} catch {
+  /* Startup continues without memory. */
+}
 ```
 
-Merge the following entry into `~/.codex/hooks.json` for Codex CLI or the `hooks` configuration in `~/.claude/settings.json` for Claude Code. Substitute your adapter and Node paths using the host shell’s quoting rules. A startup-only matcher avoids reinjecting on resume or compaction.
+Register it in `~/.codex/hooks.json` (Codex CLI) or `~/.claude/settings.json` (Claude Code). Using `"matcher": "startup"` avoids re-injecting on resume or compaction:
 
 ```json
-{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"node /absolute/path/memmark-start.mjs"}]}]}}
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [{ "type": "command", "command": "node /absolute/path/memmark-start.mjs" }]
+      }
+    ]
+  }
+}
 ```
 
-For proactive writing, include the [memory rules](rules/AGENTS.md) in that host’s trusted instructions and use its own tool permissions. Snapshot integration alone only reads. See the host-specific [Codex](https://developers.openai.com/codex/hooks) and [Claude Code](https://code.claude.com/docs/en/hooks) hook references.
+Snapshot hooks are read-only. For proactive saving in those hosts, include [rules/AGENTS.md](rules/AGENTS.md) in trusted instructions under that host's own tool permissions. References: [Codex hooks](https://developers.openai.com/codex/hooks) · [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 
-## Saving and maintenance
+## CLI & Maintenance
 
-Invoke commands as `node dist/cli.mjs <command>`:
+All subcommands run via `node dist/cli.mjs <command>`:
 
 | Command | Effect |
 | --- | --- |
-| `status [workspace]` | Effective settings, identity and absolute `globalIndex`, `projectIndex`, `branchNote` paths. Unavailable paths are null. |
-| `resolve [workspace]` | Identity evidence, candidates and slot. A conflict suppresses project context. |
-| `save [workspace]` | Read a JSON card from stdin, check its previous revision, update its index and record project identity under the store lock. |
-| `link SLOT [workspace]` | Explicitly bind an existing materialized slot, retaining its name. |
-| `doctor` | Check local index links, orphaned cards, registry and lock state. Wiki warnings are advisory. |
-| `archive BRANCH [workspace]` | Move a completed branch note into the project archive and update its indexes. |
+| `status [workspace]` | Effective settings, resolved identity, and absolute `globalIndex`, `projectIndex`, `branchNote` paths (`null` when unavailable). |
+| `resolve [workspace]` | Identity evidence, candidate slots, and resolved slot (conflicts suppress project context). |
+| `save [workspace]` | Read a JSON payload from `stdin`, verify `expected` revision, write card + index, and bind project identity under the store lock. |
+| `link SLOT [workspace]` | Explicitly bind a workspace to an existing materialized slot, keeping its slot name. |
+| `doctor` | Verify local index links, orphaned cards, `registry.json`, and lock state (wiki-link warnings are advisory). |
+| `archive BRANCH [workspace]` | Move a finished branch note into `projects/<slot>/archive/` and update indexes. |
+| `import-claude --from DIR --workspace DIR [--apply]` | Preview (or `--apply`) importing private Claude Code Markdown notes into `projects/<slot>/claude-import/notes/`. |
 
-For concurrent writers, send one JSON object to `save`. Example stdin:
+### Atomic `save` Payload
+
+Concurrent writers serialize saves by piping one JSON object to `save` (`expected: "new"` for new cards, or the previous raw card byte SHA-256 for edits; lowercase portable relative paths):
 
 ```json
-{"scope":"project","card":"decisions/offline.md","title":"Offline cache","summary":"Retain the last response on failure.","expected":"new","content":"---\nname: offline\ndescription: Keep the previous response\ntype: project\n---\nOffline clients need the last successful response.\n"}
+{
+  "scope": "project",
+  "card": "decisions/offline.md",
+  "title": "Offline cache",
+  "summary": "Retain the last response on failure.",
+  "expected": "new",
+  "content": "---\nname: offline\ndescription: Keep the previous response\ntype: project\n---\nOffline clients need the last successful response.\n"
+}
 ```
 
-For an edit, use the SHA-256 of the previous card bytes as `expected`. The successful response includes the new revision. Use lowercase portable filenames. All participating writers must use this entry point for serialized saves. For a host-native edit, match the old text and reread on conflict. Never use a shell or CLI to bypass a denied write. If the card exists but its link is missing, reread the card and repair the index or retry the identical save. Inspect a leftover lock and active writers before recovery.
+### Importing Claude Code Project Notes
 
-Preview a single **private project** memory directory from Claude Code:
+Preview first without writing:
 
 ```sh
 node dist/cli.mjs import-claude --from "/absolute/source/memory" --workspace "/absolute/project"
 ```
 
-Review the source, destination, files, skips and conflicts. Repeat with `--apply` to copy regular UTF-8 Markdown under `projects/<slot>/claude-import/notes/` and add one pointer to the parent index. Matching files can be retried; different existing content blocks the import. Choose the real project explicitly. Encoded source directory names cannot identify repositories reliably. Team memory requires a separate intentional source selection. Only import material all consumers are allowed to read.
+Inspect the reported source, target slot, file list, skips, and conflicts, then re-run with `--apply`. Identical files are idempotent; differing existing files abort safely. Always pass the real project `--workspace` (encoded Claude folder names cannot reliably identify repositories).
 
-## Contributing
+## Development & Verification
 
-Run `npm ci` and `npm test` to type-check, bundle and test. Run `node --test test/install.test.mjs` on the shipped distribution before installing development dependencies. With the AGY CLI, validate both the source and installed directory using `agy plugin validate --strict <directory>`. The CI matrix runs on Windows, Linux and macOS with Node 20 and the current LTS.
+```sh
+npm ci
+npm test
+```
 
-[MIT License](LICENSE) · [lnyuyu](https://github.com/lnyuyu)
+To verify zero-dependency installation on a clean checkout before `npm ci`, run `node --test test/install.test.mjs`. With the Antigravity CLI installed, validate both source and installed plugin directories via `agy plugin validate --strict <directory>`. CI tests the shipped bundle across Windows, Linux, and macOS on Node 20 and current LTS.
 
+## License
+
+[MIT](LICENSE) © [lnyuyu](https://github.com/lnyuyu)
