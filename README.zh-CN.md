@@ -1,4 +1,4 @@
-# Memmark — 本地 Markdown 记忆本
+# agy-memmark
 
 [English](README.md)
 
@@ -8,7 +8,7 @@
 node scripts/install.mjs
 ```
 
-需要 Node.js 20 或更高版本，新安装建议选仍受支持的 LTS。包内已有可直接运行的 CLI，安装无需编译或下载 npm 依赖。在 Antigravity 已安装插件中启用 **Memmark**，再开一个新会话。卸载时从源码或发布包运行 `node scripts/install.mjs --uninstall`。安装器按清单移除程序文件，保留记忆、配置、备份和用户额外放入的文件。
+需要 Node.js 20 或更高版本，新安装建议选仍受支持的 LTS。包内已有可直接运行的 CLI，安装无需编译或下载 npm 依赖。在 Antigravity 已安装插件中启用 **agy-memmark**，再开一个新会话。卸载时从源码或发布包运行 `node scripts/install.mjs --uninstall`。安装器按清单移除程序文件，保留记忆、配置、备份和用户额外放入的文件。
 
 在允许写入的协作中，遇到会重复用到的纠偏、代码解释不了的取舍或影响下次接手的分支节点，Agent 可主动更新主题卡和索引。两步都成功后顺口说明记下了什么。只读审查、普通问答和一次性修复无需建卡。
 

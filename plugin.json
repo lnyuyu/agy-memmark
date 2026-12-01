@@ -1,6 +1,6 @@
 {
   "name": "agy-memmark",
-  "displayName": "Memmark — Local Markdown Memory",
+  "displayName": "agy-memmark",
   "version": "0.1.0",
   "logo": "assets/logo.svg",
   "description": "Local Markdown memory for projects and branches, with a read-only startup snapshot that other agents can share.",

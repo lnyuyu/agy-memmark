@@ -1,4 +1,4 @@
-# Memmark — Local Markdown Memory
+# agy-memmark
 
 [简体中文](README.zh-CN.md)
 
@@ -8,7 +8,7 @@ From an extracted release or a clone, run:
 node scripts/install.mjs
 ```
 
-Requires Node.js 20 or later. Use a supported LTS for a new installation. The bundled CLI has no runtime npm dependencies. Enable **Memmark** in Antigravity’s installed plugins and open a new conversation. To uninstall, run `node scripts/install.mjs --uninstall` from the source distribution. It removes the listed plugin files and keeps your notes, configuration, backups and unrelated files.
+Requires Node.js 20 or later. Use a supported LTS for a new installation. The bundled CLI has no runtime npm dependencies. Enable **agy-memmark** in Antigravity’s installed plugins and open a new conversation. To uninstall, run `node scripts/install.mjs --uninstall` from the source distribution. It removes the listed plugin files and keeps your notes, configuration, backups and unrelated files.
 
 Memmark keeps decisions you would otherwise have to explain again. In a writable session, a recurring correction, an architectural choice or a branch handoff can update an existing Markdown card and its index. A successful save gets a brief acknowledgment. Read-only reviews and routine changes leave the notebook alone.
 
