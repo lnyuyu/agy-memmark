@@ -1,0 +1,19 @@
+{
+  "name": "agy-memmark",
+  "displayName": "Memmark — Local Markdown Memory",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Local Markdown memory for projects and branches, with a read-only startup snapshot that other agents can share.",
+  "author": {
+    "name": "lnyuyu",
+    "url": "https://github.com/lnyuyu"
+  },
+  "homepage": "https://github.com/lnyuyu/agy-memmark",
+  "repository": "https://github.com/lnyuyu/agy-memmark",
+  "license": "MIT",
+  "suggestedPrompts": [
+    "Show the current project's memory index.",
+    "Where are my local project and branch notes stored?",
+    "Preview importing my Claude Code project notes."
+  ]
+}

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64" role="img" aria-label="Local memory notebook">
+  <rect x="8" y="7" width="48" height="50" rx="8" fill="#22505d" stroke="#98c9c3" stroke-width="2"/>
+  <path d="M19 10v44" stroke="#98c9c3" stroke-width="2"/>
+  <path d="M39 9h9v18l-4.5-3-4.5 3z" fill="#ffd49a"/>
+  <path d="M26 35h20m-20 8h13" fill="none" stroke="#f3f5ed" stroke-linecap="round" stroke-width="3"/>
+</svg>

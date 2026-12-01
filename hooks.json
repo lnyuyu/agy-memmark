@@ -1,0 +1,23 @@
+{
+  "agy-memmark": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./dist/cli.mjs session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/cli.mjs pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
