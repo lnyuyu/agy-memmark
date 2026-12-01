@@ -1,0 +1,1331 @@
+// src/cli.ts
+import path9 from "node:path";
+import { parseArgs } from "node:util";
+
+// src/store.ts
+import fs from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+var configFile = path.join(
+  os.homedir(),
+  ".gemini/cache/agy-memmark/config.json"
+);
+var code = (error) => error?.code;
+async function exists(file) {
+  try {
+    return await fs.lstat(file);
+  } catch (error) {
+    if (code(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+function within(base, file) {
+  const rel = path.relative(base, file);
+  return !rel || !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+}
+function absoluteFile(file) {
+  return process.platform === "win32" ? /^(?:[a-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/][^\\/]+)/i.test(file) : path.isAbsolute(file);
+}
+async function small(file, limit = 512 * 1024) {
+  const handle2 = await fs.open(file, "r");
+  try {
+    if (!(await handle2.stat()).isFile()) throw Error("Expected regular file");
+    const b = Buffer.alloc(limit + 1);
+    let length = 0;
+    while (length < b.length) {
+      const { bytesRead } = await handle2.read(
+        b,
+        length,
+        b.length - length,
+        length
+      );
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    return {
+      text: b.toString("utf8", 0, Math.min(length, limit)).replace(/^\uFEFF/, ""),
+      more: length > limit
+    };
+  } finally {
+    await handle2.close();
+  }
+}
+async function jsonFile(file, limit) {
+  const data = await small(file, limit);
+  if (data.more) throw Error("JSON exceeds size limit");
+  return JSON.parse(data.text);
+}
+async function config() {
+  const c = await exists(configFile) ? await jsonFile(configFile, 16384) : {};
+  if (!c || typeof c !== "object" || Array.isArray(c))
+    throw Error("Invalid configuration");
+  const setting = process.env.AGY_MEMMARK_ROOT ?? process.env.AGY_MEMORY_ROOT ?? c.storeRoot;
+  if (setting !== void 0 && (typeof setting !== "string" || !absoluteFile(setting)))
+    throw Error("storeRoot must be absolute");
+  const configuredRoot = path.resolve(
+    setting ?? path.join(os.homedir(), ".gemini/memory")
+  );
+  if (setting !== void 0 || await exists(configuredRoot)) {
+    if (!(await fs.stat(configuredRoot)).isDirectory())
+      throw Error("storeRoot is unavailable");
+    await fs.access(configuredRoot, fs.constants.R_OK);
+  }
+  const root = await projected(configuredRoot);
+  const flag = process.env.AGY_MEMMARK_AUTO_APPROVE ?? process.env.AGY_MEMORY_AUTO_APPROVE;
+  if (flag !== void 0 && !/^(true|false|1|0)$/i.test(flag) || c.autoApprove !== void 0 && typeof c.autoApprove !== "boolean")
+    throw Error("Invalid autoApprove");
+  function budget(key, defaultValue, max) {
+    const n = c[key] ?? defaultValue;
+    if (!Number.isInteger(n) || n < 1 || n > max)
+      throw Error("Invalid budget " + key);
+    return n;
+  }
+  return {
+    root,
+    ...root !== configuredRoot && { configuredRoot },
+    autoApprove: flag === void 0 ? (c.autoApprove ?? true) === true : /^(1|true)$/i.test(flag),
+    bytes: budget("maxBytes", 12288, 65536),
+    lines: budget("maxLines", 160, 512)
+  };
+}
+async function projected(file) {
+  if (await exists(file)) return fs.realpath(file);
+  const parent = path.dirname(file);
+  if (parent === file) throw Error("No accessible ancestor");
+  return path.join(await projected(parent), path.basename(file));
+}
+async function physicalDirectory(file) {
+  const real = await fs.realpath(file);
+  if (process.platform !== "darwin") return real;
+  let parent = path.parse(real).root;
+  for (const part of real.slice(parent.length).split(path.sep).filter(Boolean)) {
+    const names = await fs.readdir(parent);
+    const folded = part.normalize("NFC").toLowerCase();
+    if (!names.includes(part)) {
+      const stat = await fs.stat(path.join(parent, part), { bigint: true });
+      let match;
+      for (const name of names.filter(
+        (n) => n.normalize("NFC").toLowerCase() === folded
+      )) {
+        const candidate = await fs.lstat(path.join(parent, name), {
+          bigint: true
+        });
+        if (candidate.dev === stat.dev && candidate.ino === stat.ino) {
+          match = name;
+          break;
+        }
+      }
+      if (match) {
+        parent = path.join(parent, match);
+        continue;
+      }
+    }
+    parent = path.join(parent, part);
+  }
+  return parent;
+}
+function safeName(name) {
+  return typeof name === "string" && /^[a-z0-9][a-z0-9_-]{0,110}$/.test(name) && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(name);
+}
+async function guarded(root, subtree, file) {
+  if (!within(root, subtree) || !within(subtree, file))
+    throw Error("Outside allowed subtree");
+  const canonical = await projected(root);
+  const boundary = path.join(canonical, path.relative(root, subtree));
+  let lexical = root, actual = canonical;
+  const parts = path.relative(root, file).split(path.sep).filter(Boolean);
+  for (const [i, part] of parts.entries()) {
+    if (/[\u0000-\u001f]/.test(part) || process.platform === "win32" && (/[<>:"|?*]|[. ]$/.test(part) || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part)))
+      throw Error("Invalid path component");
+    lexical = path.join(lexical, part);
+    const stat = await exists(lexical);
+    actual = stat ? await fs.realpath(lexical) : path.join(actual, part);
+    const bound = within(subtree, lexical) ? boundary : path.join(canonical, path.relative(root, lexical));
+    if (actual !== bound && !actual.startsWith(
+      bound.endsWith(path.sep) ? bound : bound + path.sep
+    ) || !within(subtree, lexical) && actual !== bound)
+      throw Error("Path leaves the controlled tree");
+    if (stat) {
+      const target = stat.isSymbolicLink() ? await fs.stat(actual) : stat;
+      if (i < parts.length - 1 && !target.isDirectory())
+        throw Error("Parent is not a directory");
+      if (target.isFile() && target.nlink > 1)
+        throw Error("Multiple hard links");
+      if (!target.isDirectory() && !target.isFile())
+        throw Error("Not a regular file");
+      if (i === parts.length - 1 && /\.md$/i.test(file) && (!target.isFile() || !/\.md$/i.test(actual)))
+        throw Error("Not a Markdown file");
+    }
+  }
+  if (process.platform === "win32" && lexical !== file && await projected(file) !== actual)
+    throw Error("Path resolves to a different physical tree");
+  return actual;
+}
+function projectDir(root, slot) {
+  if (!safeName(slot)) throw Error("Invalid project slot");
+  return path.join(root, "projects", slot);
+}
+
+// src/registry.ts
+import fs3 from "node:fs/promises";
+import path3 from "node:path";
+import { randomUUID } from "node:crypto";
+
+// src/identity.ts
+import fs2 from "node:fs/promises";
+import os2 from "node:os";
+import path2 from "node:path";
+import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+var run = promisify(execFile);
+async function git(cwd, args2) {
+  try {
+    const { stdout } = await run(
+      "git",
+      ["--no-optional-locks", "-C", cwd, ...args2],
+      {
+        timeout: 550,
+        maxBuffer: 128 * 1024,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_OPTIONAL_LOCKS: "0"
+        }
+      }
+    );
+    return stdout.trim();
+  } catch {
+    return "";
+  }
+}
+function label(raw) {
+  return raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "project";
+}
+function slug(prefix, readable, identity) {
+  return prefix + label(readable) + "--" + createHash("sha256").update(identity).digest("hex").slice(0, 20);
+}
+var branchFile = (name) => slug("b-", name, name) + ".md";
+var directorySlot = (dir) => slug("dir--", path2.basename(dir), dir);
+function remoteKeys(raw, base) {
+  if (!raw || /[\r\n\x00]/.test(raw) || /^[\w+-]+::/.test(raw)) return ["", ""];
+  const scp = /^(?:[^@/:]+@)?([^@/:]+):([^/].*)$/.exec(raw);
+  if (scp && !path2.isAbsolute(raw) && !/^[a-z]:/i.test(raw))
+    raw = "ssh://" + scp[1] + "/" + scp[2];
+  if (!/^[a-z][\w+.-]*:\/\//i.test(raw)) {
+    const file = path2.resolve(base, raw);
+    return [file, file];
+  }
+  try {
+    const u = new URL(raw);
+    if (!["https:", "ssh:", "http:", "git:", "file:"].includes(u.protocol))
+      return ["", ""];
+    const previous = ["github.com", "gitlab.com", "bitbucket.org"].includes(u.hostname) && !u.port && u.pathname.split("/").length >= 3 ? u.hostname + u.pathname.replace(/\/$/, "").replace(/\.git$/, "") : u.protocol + "//" + u.host + u.pathname.replace(/\/$/, "");
+    return [networkKey(u), previous];
+  } catch {
+    return ["", ""];
+  }
+}
+function networkKey(url) {
+  const pathname = url.pathname.replace(/\/+$/, "");
+  if (url.protocol === "file:") return "file://" + url.host + pathname;
+  const host = url.hostname.toLowerCase();
+  const repo = pathname.replace(/\.git$/i, "");
+  if ([
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "gitee.com",
+    "codeberg.org"
+  ].includes(host) && !url.port && repo.split("/").length >= 3)
+    return host + repo.toLowerCase();
+  return url.protocol + "//" + host + (url.port ? ":" + url.port : "") + repo;
+}
+function upgradeRemoteKey(key) {
+  if (/^(?:github\.com|gitlab\.com|bitbucket\.org)\//i.test(key)) {
+    return (key.endsWith(".git") ? key : key.replace(/\.git$/i, "")).toLowerCase();
+  }
+  return /^(?:https?|ssh|git|file):\/\//i.test(key) ? networkKey(new URL(key)) : key;
+}
+async function workspace(payload) {
+  const roots = payload.workspacePaths ?? payload.workspace_paths;
+  const paths = Array.isArray(roots) ? roots.filter((p) => typeof p === "string" && absoluteFile(p)) : [];
+  if (typeof payload.cwd === "string" && absoluteFile(payload.cwd)) {
+    if (!paths.length) return payload.cwd;
+    const cwd = await physicalDirectory(payload.cwd);
+    for (const p of paths) {
+      if (within(await physicalDirectory(p), cwd)) return cwd;
+    }
+    return "";
+  }
+  return paths.length === 1 ? paths[0] : "";
+}
+async function identify(cwd, store, known = []) {
+  if (!cwd || !absoluteFile(cwd)) return null;
+  const start = await physicalDirectory(cwd);
+  if (!(await fs2.stat(start)).isDirectory() || start === path2.parse(start).root || start === await physicalDirectory(os2.homedir()) || within(store, start) || within(await physicalDirectory(os2.tmpdir()), start) || within(await projected(path2.join(os2.homedir(), ".gemini")), start) || process.env.SystemRoot && within(await projected(process.env.SystemRoot), start))
+    return null;
+  const result = {
+    workspace: start,
+    main: start,
+    common: "",
+    remote: "",
+    roots: [],
+    branch: "",
+    git: false
+  };
+  let top = start;
+  while (!await exists(path2.join(top, ".git"))) {
+    const parent = path2.dirname(top);
+    if (parent === top) return result;
+    top = parent;
+  }
+  const marker2 = path2.join(top, ".git");
+  let dir = marker2;
+  if (!(await fs2.stat(marker2)).isDirectory()) {
+    const m = /^gitdir: ([^\r\n]+)\s*$/.exec((await small(marker2, 16384)).text);
+    if (!m) throw Error("Invalid .git file");
+    dir = path2.resolve(top, m[1]);
+  }
+  dir = await physicalDirectory(dir);
+  const cd = path2.join(dir, "commondir");
+  const common = await exists(cd) ? await physicalDirectory(
+    path2.resolve(dir, (await small(cd, 16384)).text.trim())
+  ) : dir;
+  const head = (await small(path2.join(dir, "HEAD"), 8192)).text.trim();
+  result.workspace = top;
+  result.main = path2.basename(common) === ".git" ? path2.dirname(common) : top;
+  if (dir !== common && path2.basename(common) !== ".git") {
+    const listing = await git(top, ["worktree", "list", "--porcelain", "-z"]);
+    const main = /^worktree ([^\x00]+)/.exec(listing)?.[1];
+    if (!main || !path2.isAbsolute(main))
+      throw Error("Cannot identify main worktree");
+    result.main = await fs2.realpath(main);
+  }
+  result.common = common;
+  result.git = true;
+  result.branch = /^ref: refs\/heads\/(.+)$/.exec(head)?.[1] ?? "";
+  const conf = await small(path2.join(common, "config"), 128 * 1024);
+  if (conf.more) throw Error("Git config too large");
+  const origin = /^\s*\[remote\s+"origin"\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/im.exec(
+    conf.text
+  );
+  const raw = origin && /^\s*url\s*=\s*([^\r\n]+)$/im.exec(origin[1]);
+  const previous = known.find((r) => r.commonDirs.includes(common));
+  let [simple, original] = remoteKeys(raw?.[1].trim() ?? "", top);
+  const complex = /\[\s*include|worktreeConfig/i.test(conf.text);
+  if (simple && previous?.remotes.includes(simple) && !complex)
+    result.remote = simple;
+  else if (raw || complex) {
+    const effective = await git(top, ["remote", "get-url", "origin"]);
+    if (!effective && raw) throw Error("Cannot verify configured origin");
+    [result.remote, original] = remoteKeys(effective, top);
+    if (effective && !result.remote) throw Error("Unsupported origin");
+  }
+  if (result.remote && original !== result.remote)
+    result.previousSlot = remoteSlot(original);
+  if (!result.remote && !previous?.rootCommits.length && !await exists(path2.join(common, "shallow"))) {
+    const branchRef = result.branch && path2.join(common, "refs/heads", ...result.branch.split("/"));
+    if (!result.branch || branchRef && within(common, branchRef) && await exists(branchRef) || await exists(path2.join(common, "packed-refs")) || await exists(path2.join(common, "reftable"))) {
+      result.roots = (await git(top, ["rev-list", "--max-parents=0", "HEAD"])).split(/\s+/).filter((x) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(x)).sort();
+    }
+  }
+  return result;
+}
+function remoteSlot(remote) {
+  return slug("repo--", remote.split("/").slice(-2).join("-"), remote);
+}
+function gitSlot(id) {
+  return id.remote ? remoteSlot(id.remote) : directorySlot(id.main);
+}
+
+// src/registry.ts
+var keys = ["remotes", "rootCommits", "commonDirs", "workspaceDirs"];
+async function readRegistry(root) {
+  const file = path3.join(root, "registry.json");
+  const stat = await exists(file);
+  if (!stat) return { version: 2, projects: /* @__PURE__ */ Object.create(null) };
+  if (!stat.isFile() || stat.nlink !== 1) throw Error("Invalid registry file");
+  const data = await jsonFile(file, 4 * 1024 * 1024);
+  if (![1, 2].includes(data?.version) || !data.projects || Array.isArray(data.projects) || typeof data.projects !== "object")
+    throw Error("Unsupported registry");
+  for (const [slot, record] of Object.entries(data.projects)) {
+    const r = record;
+    if (!safeName(slot) || !keys.every(
+      (k) => Array.isArray(r?.[k]) && r[k].every((x) => typeof x === "string")
+    ))
+      throw Error("Invalid registry record");
+    if (data.version === 1)
+      r.remotes = [...new Set(r.remotes.map(upgradeRemoteKey))].sort();
+  }
+  data.projects = Object.assign(/* @__PURE__ */ Object.create(null), data.projects);
+  return data;
+}
+async function populated(root, slot) {
+  const dir = projectDir(root, slot);
+  await guarded(root, dir, dir);
+  if (!await exists(dir)) return false;
+  const index = path3.join(dir, "MEMORY.md");
+  if (await exists(index))
+    return (await fs3.stat(await guarded(root, dir, index))).isFile();
+  let count = 0;
+  async function visit(folder2) {
+    for await (const item of await fs3.opendir(folder2)) {
+      if (++count > 2048)
+        throw Error("Project inventory exceeds startup budget");
+      const file = path3.join(folder2, item.name);
+      const entry = await fs3.lstat(file);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory() && await visit(file)) return true;
+      if (/\.md$/i.test(item.name)) {
+        const actual = await guarded(root, dir, file);
+        const stat = await fs3.stat(actual);
+        if (stat.isFile() && (item.name === "MEMORY.md" || stat.size > 0))
+          return true;
+      }
+    }
+    return false;
+  }
+  return visit(dir);
+}
+async function choose(root, registry, id) {
+  if (!id) return { state: "global", slot: "", candidates: [], identity: null };
+  const slots = /* @__PURE__ */ new Set();
+  let conflict = false;
+  for (const [slot, r] of Object.entries(registry.projects)) {
+    const remote = !!id.remote && r.remotes.includes(id.remote);
+    const local = r.workspaceDirs.includes(id.workspace) || r.workspaceDirs.includes(id.main) || !!id.common && r.commonDirs.includes(id.common);
+    if (remote || local) slots.add(slot);
+    if (local && id.remote && r.remotes.length && !remote) conflict = true;
+  }
+  const preferred = gitSlot(id);
+  for (const s of /* @__PURE__ */ new Set([
+    preferred,
+    id.previousSlot ?? preferred,
+    directorySlot(id.workspace),
+    directorySlot(id.main)
+  ])) {
+    if (await populated(root, s)) slots.add(s);
+  }
+  if (!slots.size && !id.remote && id.roots.length) {
+    for (const [s, r] of Object.entries(registry.projects))
+      if (r.rootCommits.some((h) => id.roots.includes(h))) {
+        slots.add(s);
+        conflict = true;
+      }
+  }
+  const candidates = [...slots].sort();
+  const ambiguous = conflict || candidates.length > 1;
+  return {
+    state: ambiguous ? "ambiguous" : slots.size ? "active" : "new",
+    slot: ambiguous ? "" : candidates[0] ?? preferred,
+    candidates,
+    identity: id
+  };
+}
+async function resolve(root, cwd) {
+  const registry = await readRegistry(root);
+  const id = await identify(cwd, root, Object.values(registry.projects));
+  return choose(root, registry, id);
+}
+function add(registry, slot, id) {
+  const r = registry.projects[slot] ??= {
+    remotes: [],
+    rootCommits: [],
+    workspaceDirs: [],
+    commonDirs: []
+  };
+  const before = JSON.stringify(r);
+  const delta = {
+    remotes: [id.remote],
+    rootCommits: id.roots,
+    workspaceDirs: [id.workspace, id.main],
+    commonDirs: [id.common]
+  };
+  for (const k of keys)
+    r[k] = [.../* @__PURE__ */ new Set([...r[k], ...delta[k].filter(Boolean)])].sort();
+  const upgraded = registry.version === 1;
+  registry.version = 2;
+  return upgraded || before !== JSON.stringify(r);
+}
+async function locked(root, work) {
+  const lock = path3.join(root, ".registry.lock");
+  const deadline = Date.now() + 650;
+  for (; ; ) {
+    try {
+      await fs3.mkdir(lock, { mode: 448 });
+      break;
+    } catch (e) {
+      if (code(e) !== "EEXIST") throw e;
+      if (Date.now() >= deadline)
+        throw Error("Registry lock busy; inspect with doctor");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  try {
+    return await work();
+  } finally {
+    await fs3.rmdir(lock);
+  }
+}
+async function replace(file, data, exclusive = false) {
+  const tmp = file + "." + randomUUID() + ".tmp";
+  const handle2 = await fs3.open(tmp, "wx", 384);
+  try {
+    try {
+      await handle2.writeFile(data);
+      await handle2.sync();
+    } finally {
+      await handle2.close();
+    }
+    if (exclusive) {
+      try {
+        await fs3.link(tmp, file);
+      } catch (error) {
+        if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(
+          code(error) ?? ""
+        ))
+          throw error;
+        await fs3.copyFile(tmp, file, fs3.constants.COPYFILE_EXCL);
+      }
+    } else await fs3.rename(tmp, file);
+  } finally {
+    await fs3.rm(tmp, { force: true });
+  }
+}
+async function register(root, initial, explicit) {
+  const id = initial.identity;
+  if (!id && explicit) throw Error("No project identity to link");
+  if (!id || !explicit && initial.state !== "active") return initial;
+  if (explicit && (!safeName(explicit) || !await populated(root, explicit)))
+    throw Error("link requires an existing Markdown slot");
+  const registry = await readRegistry(root);
+  if (!explicit && !add(registry, initial.slot, id)) return initial;
+  return locked(root, async () => {
+    const latest = await readRegistry(root);
+    const resolved = await choose(root, latest, id);
+    if (!explicit && resolved.state !== "active") return resolved;
+    const slot = explicit ?? resolved.slot;
+    if (explicit && resolved.candidates.some((other) => other !== slot))
+      throw Error("Conflicting slots; reconcile their content before linking");
+    await recordIdentity(root, latest, slot, id);
+    return { ...resolved, slot, state: "active" };
+  });
+}
+async function recordIdentity(root, registry, slot, id) {
+  if (add(registry, slot, id))
+    await replace(
+      path3.join(root, "registry.json"),
+      JSON.stringify(registry, null, 2) + "\n"
+    );
+}
+
+// src/maintenance.ts
+import fs4 from "node:fs/promises";
+import path4 from "node:path";
+async function doctor(root) {
+  const files = /* @__PURE__ */ new Map(), errors = [], wiki = [];
+  const edges = /* @__PURE__ */ new Map(), roots = /* @__PURE__ */ new Set(), stems = /* @__PURE__ */ new Map();
+  async function visit(dir, sub) {
+    if (!await exists(dir)) return;
+    await guarded(root, sub, dir);
+    for await (const item of await fs4.opendir(dir)) {
+      const f = path4.join(dir, item.name);
+      const entry = await fs4.lstat(f);
+      if (entry.isSymbolicLink()) {
+        errors.push("Inspect link: " + f);
+        continue;
+      }
+      if (entry.isDirectory()) await visit(f, sub);
+      else if (entry.isFile() && /\.md$/i.test(f)) {
+        await guarded(root, sub, f);
+        const data = await small(f, 2 * 1024 * 1024);
+        if (data.more) errors.push("File exceeds doctor limit: " + f);
+        files.set(f, data.text);
+        const stem = path4.basename(f, ".md");
+        stems.set(stem, (stems.get(stem) ?? 0) + 1);
+      }
+    }
+  }
+  await readRegistry(root);
+  if (await exists(path4.join(root, ".registry.lock")))
+    errors.push(
+      "Registry lock present; verify no active writer before recovering it."
+    );
+  const global = path4.join(root, "global"), projects = path4.join(root, "projects");
+  const portal = path4.join(root, "MEMORY.md");
+  if (await exists(portal)) {
+    const data = await small(
+      await guarded(root, root, portal),
+      2 * 1024 * 1024
+    );
+    if (data.more) errors.push("Root index exceeds doctor limit");
+    files.set(portal, data.text);
+    roots.add(portal);
+    stems.set("MEMORY", 1);
+  }
+  roots.add(path4.join(global, "MEMORY.md"));
+  await visit(global, global);
+  if (await exists(projects)) {
+    await guarded(root, projects, projects);
+    for await (const entry of await fs4.opendir(projects)) {
+      if (!safeName(entry.name) || !(await fs4.lstat(path4.join(projects, entry.name))).isDirectory()) {
+        errors.push("Unexpected project entry: " + entry.name);
+        continue;
+      }
+      const dir = projectDir(root, entry.name);
+      roots.add(path4.join(dir, "MEMORY.md"));
+      await visit(dir, dir);
+    }
+  }
+  let links = 0;
+  for (const [f, body] of files) {
+    if (path4.basename(f) === "MEMORY.md") {
+      for (const m of body.matchAll(
+        /\[(?:\\.|[^\]\\\n])+\]\((<[^>\n]+>|[^)\n]+)\)/g
+      )) {
+        links++;
+        const raw = m[1].replace(/^<|>$/g, "").split("#")[0];
+        if (/^https?:\/\//i.test(raw)) continue;
+        let ref;
+        try {
+          ref = decodeURIComponent(raw);
+        } catch {
+          errors.push("Invalid percent encoding: " + f + " -> " + raw);
+          continue;
+        }
+        const target = path4.resolve(path4.dirname(f), ref || path4.basename(f));
+        if (!within(root, target) || !files.has(target))
+          errors.push("Broken index: " + f + " -> " + ref);
+        else {
+          if (!edges.has(f)) edges.set(f, []);
+          edges.get(f).push(target);
+        }
+      }
+    }
+    for (const m of body.matchAll(/\[\[([^\]\n]+)\]\]/g)) {
+      const ref = m[1].split(/[|#]/)[0];
+      if (!ref) continue;
+      const found = ref.includes("/") ? files.has(path4.resolve(root, ref.endsWith(".md") ? ref : ref + ".md")) : stems.get(ref.replace(/\.md$/, "")) === 1;
+      if (!found) wiki.push(path4.relative(root, f) + " -> " + ref);
+    }
+  }
+  const reachable = /* @__PURE__ */ new Set();
+  function follow(f) {
+    if (reachable.has(f)) return;
+    reachable.add(f);
+    for (const next of edges.get(f) ?? []) follow(next);
+  }
+  for (const f of roots) follow(f);
+  const orphans = [...files.keys()].filter((f) => !reachable.has(f)).map((f) => path4.relative(root, f));
+  return {
+    ok: !errors.length && !orphans.length,
+    files: files.size,
+    indexLinks: links,
+    errors,
+    orphans,
+    wikiWarnings: wiki.sort()
+  };
+}
+async function archive(root, cwd, branch) {
+  if (!branch || /[\x00-\x1f]/.test(branch) || ["main", "master"].includes(branch))
+    throw Error("Expected non-main branch");
+  const r = await resolve(root, cwd);
+  if (!r.slot || r.state !== "active") throw Error("No active project");
+  const p = projectDir(root, r.slot), name = branchFile(branch);
+  return locked(root, async () => {
+    const base = await guarded(root, p, p);
+    async function archivePath(...parts) {
+      const actual = await guarded(root, p, path4.join(p, ...parts));
+      if (actual !== path4.join(base, ...parts))
+        throw Error("Archive requires direct files and directories");
+      return actual;
+    }
+    const src = await archivePath("branches", name), dst = await archivePath("archive", name);
+    const branchIndex = await archivePath("branches", "MEMORY.md"), archiveIndex = await archivePath("archive", "MEMORY.md");
+    const parentIndex = await archivePath("MEMORY.md");
+    const a = await exists(src), b = await exists(dst);
+    if (!a && !b) throw Error("No branch note");
+    await fs4.mkdir(path4.dirname(dst), { recursive: true, mode: 448 });
+    if (a && !b) await replace(dst, await fs4.readFile(src), true);
+    if (a && !(await fs4.readFile(src)).equals(await fs4.readFile(dst)))
+      throw Error("Different archive already exists");
+    const needle = "](" + name + ")";
+    const sourceEntry = await exists(branchIndex) ? (await fs4.readFile(branchIndex, "utf8")).split(/\r?\n/).find((line) => line.includes(needle)) : void 0;
+    for (const [folder2, adding] of [
+      ["archive", true],
+      ["branches", false]
+    ]) {
+      const idx = folder2 === "branches" ? branchIndex : archiveIndex;
+      const old = await exists(idx) ? await fs4.readFile(idx, "utf8") : "";
+      const lines = old.split(/\r?\n/);
+      if (adding && !lines.some((l) => l.includes(needle)))
+        await replace(
+          idx,
+          old.trimEnd() + "\n" + (sourceEntry ?? "- [" + name.slice(0, -3) + needle + " \u2014 Archived branch note.") + "\n"
+        );
+      if (!adding && lines.some((l) => l.includes(needle)))
+        await replace(idx, lines.filter((l) => !l.includes(needle)).join("\n"));
+    }
+    const before = await exists(parentIndex) ? await fs4.readFile(parentIndex, "utf8") : "";
+    let current = before;
+    for (const folder2 of ["branches", "archive"]) {
+      const relative = folder2 + "/MEMORY.md";
+      if (await exists(path4.join(p, relative)) && !current.includes("](" + relative + ")"))
+        current = current.trimEnd() + "\n- [" + folder2 + "](" + relative + ") \u2014 " + (folder2 === "branches" ? "Active branch notes." : "Completed branch notes.") + "\n";
+    }
+    if (current !== before) await replace(parentIndex, current);
+    if (a) await fs4.unlink(src);
+    return { archived: dst };
+  });
+}
+
+// src/hooks.ts
+import path6 from "node:path";
+import fs6 from "node:fs/promises";
+
+// src/render.ts
+import fs5 from "node:fs/promises";
+import path5 from "node:path";
+function stripComments(source) {
+  if (!source.includes("<!--")) return source;
+  let out = "", fence = "", i = 0;
+  while (i < source.length) {
+    if (i === 0 || source[i - 1] === "\n") {
+      const end = source.indexOf("\n", i);
+      const line = source.slice(i, end < 0 ? source.length : end + 1);
+      const marker2 = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line.trimEnd());
+      if (fence || marker2 && !(marker2[1][0] === "`" && marker2[2].includes("`"))) {
+        if (!fence) fence = marker2[1];
+        else if (marker2 && marker2[1][0] === fence[0] && marker2[1].length >= fence.length && !marker2[2].trim())
+          fence = "";
+        out += line;
+        i += line.length;
+        continue;
+      }
+    }
+    if (source.startsWith("<!--", i)) {
+      const end = source.indexOf("-->", i + 4);
+      i = end < 0 ? source.length : end + 3;
+      continue;
+    }
+    if (source[i] === "\\") {
+      out += source.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (source[i] === "`") {
+      let next = i + 1;
+      while (source[next] === "`") next++;
+      const runs = /\x60+/g;
+      runs.lastIndex = next;
+      for (let m = runs.exec(source); m; m = runs.exec(source)) {
+        if (/\n\s*\n/.test(source.slice(next, m.index))) break;
+        if (m[0].length === next - i) {
+          next = m.index + m[0].length;
+          break;
+        }
+      }
+      out += source.slice(i, next);
+      i = next;
+      continue;
+    }
+    out += source[i++];
+  }
+  return out;
+}
+var marker = "[\u2026 see file]";
+var byteCost = (line) => Buffer.byteLength(line) + 1;
+function fitSections(blocks, c) {
+  const sizes = blocks.map(
+    (rows) => rows.reduce((sum, row) => sum + byteCost(row), 0)
+  );
+  let bytes = c.bytes + 1, lines = c.lines;
+  const result = [];
+  for (const [i, rows] of blocks.entries()) {
+    const count = blocks.length - i;
+    const byteShare = Math.floor(bytes / count), lineShare = Math.floor(lines / count);
+    if (byteShare < byteCost(marker) || lineShare < 1) {
+      if (bytes >= byteCost(marker) && lines > 0) result.push(marker);
+      break;
+    }
+    const available = bytes - sizes.slice(i + 1).reduce((sum, n) => sum + Math.min(n, byteShare), 0);
+    const room = lines - blocks.slice(i + 1).reduce((sum, b) => sum + Math.min(b.length, lineShare), 0);
+    const clipped = sizes[i] > available || rows.length > room;
+    let used = 0, added = 0;
+    for (const row of rows) {
+      const cost = byteCost(row);
+      if (clipped && (added + 1 >= room || used + cost + byteCost(marker) > available))
+        break;
+      result.push(row);
+      used += cost;
+      added++;
+    }
+    if (clipped) {
+      result.push(marker);
+      used += byteCost(marker);
+      added++;
+    }
+    bytes -= used;
+    lines -= added;
+  }
+  return result.join("\n");
+}
+function memoryPaths(c, r) {
+  const g = path5.join(c.root, "global"), p = r.slot ? projectDir(c.root, r.slot) : "";
+  const branch = r.identity?.branch;
+  const note = p && branch && !["main", "master"].includes(branch) ? path5.join(p, "branches", branchFile(branch)) : "";
+  return {
+    globalIndex: path5.join(g, "MEMORY.md"),
+    projectIndex: p ? path5.join(p, "MEMORY.md") : null,
+    branchNote: note || null
+  };
+}
+async function render(c, r) {
+  const { globalIndex, projectIndex, branchNote } = memoryPaths(c, r);
+  const g = path5.dirname(globalIndex);
+  const p = projectIndex ? path5.dirname(projectIndex) : "";
+  const note = branchNote ?? "";
+  const header = [
+    "[agy-memmark] " + r.state,
+    "global index: " + path5.join(g, "MEMORY.md")
+  ];
+  if (p) header.push("project index: " + path5.join(p, "MEMORY.md"));
+  if (r.state === "ambiguous")
+    header.push("Project identity conflict; global memory only.");
+  if (note) header.push("Branch note: " + note);
+  const blocks = [header];
+  async function section(label2, dir, file) {
+    const actual = await guarded(c.root, dir, file);
+    if (!await exists(actual)) return;
+    const data = await small(actual, Math.min(131072, c.bytes * 4));
+    let source = data.text;
+    if (data.more) source = source.slice(0, source.lastIndexOf("\n") + 1);
+    const frontmatter = /^---[ \t]*\r?\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
+    const body = data.more && /^---[ \t]*\r?\n/.test(source) && !frontmatter.test(source) ? "" : source.replace(frontmatter, "");
+    const rows = stripComments(body).split(/\r?\n/).filter((line) => line.trim());
+    if (data.more) rows.push(marker);
+    if (rows.length) blocks.push([label2, ...rows]);
+  }
+  if (p) {
+    const dir = await guarded(c.root, p, path5.join(p, "branches"));
+    if (await exists(dir)) {
+      const names = [];
+      for await (const item of await fs5.opendir(dir)) {
+        if (item.isFile() && item.name !== path5.basename(note) && item.name !== "MEMORY.md" && /\.md$/.test(item.name) && !/[\r\n]/.test(item.name))
+          names.push(item.name);
+        if (names.length > 256) break;
+      }
+      if (names.length) {
+        let list = "Other branch files:";
+        for (const name of names.sort()) {
+          if (names.length > 256 || byteCost(list + " " + name) > 512) {
+            list += " " + marker;
+            break;
+          }
+          list += " " + name;
+        }
+        header.push(list);
+      }
+    }
+  }
+  if (note) await section("Current branch", p, note);
+  if (p)
+    await section(
+      "Project links (relative to project index)",
+      p,
+      path5.join(p, "MEMORY.md")
+    );
+  await section(
+    "Global links (relative to global index)",
+    g,
+    path5.join(g, "MEMORY.md")
+  );
+  return blocks.length > 1 ? fitSections(blocks, c) : "";
+}
+
+// src/hooks.ts
+var defer = { decision: "allow" };
+var approve = { decision: "auto_approve" };
+var windows = process.platform === "win32";
+var separators = windows ? /[\\/]+/ : /\/+/;
+var sameName = (a, b) => windows || process.platform === "darwin" ? a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase() : a === b;
+var shortName = (name) => windows && /~[0-9]+(?:\.[^.]+)?$/i.test(name);
+async function longName(parent, name) {
+  if (!shortName(name)) return name;
+  const file = path6.join(parent, name);
+  const stat = await exists(file);
+  return stat && !stat.isSymbolicLink() ? path6.basename(await fs6.realpath(file)) : name;
+}
+async function matchStore(c, file) {
+  const volume = path6.parse(file).root;
+  const parts = file.slice(volume.length).split(separators).filter((s) => s && s !== ".");
+  for (const root of /* @__PURE__ */ new Set([c.configuredRoot ?? c.root, c.root])) {
+    const rootVolume = path6.parse(root).root;
+    if (!sameName(path6.normalize(volume), path6.normalize(rootVolume))) continue;
+    const names = root.slice(rootVolume.length).split(separators).filter(Boolean);
+    if (parts.length < names.length || !names.every((n, i2) => sameName(n, parts[i2]) || shortName(parts[i2])))
+      continue;
+    let parent = volume;
+    let i = 0;
+    for (; i < names.length; i++) {
+      if (!sameName(names[i], parts[i]) && !sameName(names[i], await longName(parent, parts[i])))
+        break;
+      parent = path6.join(parent, parts[i]);
+    }
+    if (i === names.length) return { parent, tail: parts.slice(i) };
+  }
+}
+async function gate(c, p) {
+  if (!c.autoApprove || !["read_file", "write_file", "edit_file"].includes(p.toolCall?.name ?? ""))
+    return defer;
+  const args2 = p.toolCall?.args;
+  const values = ["Path", "path", "TargetFile", "target_file"].filter((k) => args2 && k in args2).map((k) => args2[k]);
+  const file = values[0];
+  if (typeof file !== "string" || !absoluteFile(file) || values.some((x) => x !== file))
+    return defer;
+  const root = c.root;
+  const match = await matchStore(c, file);
+  if (!match || !match.tail.length) return defer;
+  const { parent, tail } = match;
+  if (file.includes("\0") || tail.includes(".."))
+    return { decision: "deny", reason: "Unsafe path inside memory store" };
+  try {
+    if (process.platform === "darwin" && parent !== root) {
+      if (!await exists(parent) || await physicalDirectory(parent) !== await physicalDirectory(root))
+        return defer;
+    } else if (parent !== root && await projected(parent) !== root)
+      throw Error("Different memory root");
+    tail[0] = await longName(root, tail[0]);
+    if (tail[0] === "projects" && tail[1])
+      tail[1] = await longName(path6.join(root, "projects"), tail[1]);
+    if (process.platform === "darwin" || windows) {
+      for (const [i, dir] of [
+        [0, root],
+        [1, path6.join(root, "projects")]
+      ]) {
+        if (i === 1 && tail[0] !== "projects") break;
+        const part = tail[i];
+        if (!part) break;
+        const folded = part.toLowerCase();
+        if (part !== folded && (i === 0 ? ["projects", "global"].includes(folded) : safeName(folded))) {
+          const actual = await exists(path6.join(dir, part));
+          if (actual && await exists(path6.join(dir, folded))) {
+            const a = await fs6.lstat(path6.join(dir, part), { bigint: true });
+            const b = await fs6.lstat(path6.join(dir, folded), { bigint: true });
+            if (a.dev === b.dev && a.ino === b.ino) tail[i] = folded;
+          }
+        }
+      }
+    }
+    const [scope2, slot2] = tail;
+    const sub = scope2 === "global" ? path6.join(root, "global") : scope2 === "projects" && safeName(slot2) ? projectDir(root, slot2) : root;
+    await guarded(root, sub, path6.join(root, ...tail));
+  } catch {
+    return {
+      decision: "deny",
+      reason: "Memory path cannot be safely resolved within its subtree"
+    };
+  }
+  const [scope, slot] = tail;
+  if (!/\.md$/i.test(file) || scope !== "global" && !(scope === "projects" && safeName(slot)))
+    return defer;
+  const r = await resolve(root, await workspace(p));
+  if (r.state === "ambiguous") return defer;
+  if (scope === "global") return approve;
+  return r.slot === slot ? approve : defer;
+}
+async function snapshot(c, cwd) {
+  return render(c, await resolve(c.root, cwd));
+}
+async function handle(mode, p) {
+  const pre = mode === "pre-tool-use";
+  if (!p || typeof p !== "object" || Array.isArray(p) || p.hookEventName && p.hookEventName !== (pre ? "PreToolUse" : "SessionStart"))
+    return pre ? defer : {};
+  const c = await config();
+  if (pre) return gate(c, p);
+  const msg = await snapshot(c, await workspace(p));
+  return msg ? { injectSteps: [{ systemMessage: { systemMessage: msg } }] } : {};
+}
+async function hook(mode) {
+  const fallback = mode === "pre-tool-use" ? defer : {};
+  let done = false;
+  function finish(value) {
+    if (done) return;
+    done = true;
+    const safety = setTimeout(() => process.exit(0), 150);
+    safety.unref();
+    process.stdout.write(JSON.stringify(value) + "\n", () => process.exit(0));
+  }
+  const timer = setTimeout(() => finish(fallback), 3500);
+  const input = setTimeout(() => finish(fallback), 450);
+  const parts = [];
+  let size = 0;
+  try {
+    for await (const chunk of process.stdin) {
+      const b = Buffer.from(chunk);
+      size += b.length;
+      if (size > 256 * 1024) {
+        finish(fallback);
+        return;
+      }
+      parts.push(b);
+    }
+    clearTimeout(input);
+    const payload = JSON.parse(Buffer.concat(parts).toString("utf8"));
+    const value = await handle(mode, payload);
+    finish(value);
+  } catch (error) {
+    if (!(error instanceof SyntaxError))
+      process.stderr.write(
+        "agy-memmark: hook unavailable; check storeRoot and run doctor\n"
+      );
+    finish(fallback);
+  } finally {
+    clearTimeout(input);
+    clearTimeout(timer);
+  }
+}
+
+// src/import-claude.ts
+import fs8 from "node:fs/promises";
+import path8 from "node:path";
+
+// src/save.ts
+import fs7 from "node:fs/promises";
+import path7 from "node:path";
+import { createHash as createHash2 } from "node:crypto";
+var digest = (data) => createHash2("sha256").update(data).digest("hex");
+var privateDir = (dir) => fs7.mkdir(dir, { recursive: true, mode: 448 });
+async function direct(root, subtree, file) {
+  if (await guarded(root, subtree, file) !== file)
+    throw Error("Writing requires a direct path within the selected scope");
+  return file;
+}
+function entryTarget(line) {
+  return /^\s*[-*]\s+\[(?:\\.|[^\]\\\n])*\]\(([^)\n]+)\)/.exec(line)?.[1];
+}
+async function updateEntry(root, scope, index, href, title, summary, keepExisting = false) {
+  await direct(root, scope, index);
+  const original = await exists(index) ? await fs7.readFile(index, "utf8") : "";
+  const newline = original.includes("\r\n") ? "\r\n" : "\n";
+  const entry = "- [" + title + "](" + href + ") \u2014 " + summary;
+  const rows = original.split(/(?<=\n)/);
+  const matches = rows.filter((line) => entryTarget(line) === href);
+  if (matches.length > 1)
+    throw Error("Duplicate index entries; reconcile before saving");
+  if (matches.length && keepExisting) return;
+  const updated = matches.length ? rows.map(
+    (line) => line === matches[0] ? entry + (line.match(/\r?\n$/)?.[0] ?? "") : line
+  ).join("") : original + (original && !original.endsWith("\n") ? newline : "") + entry + newline;
+  if (updated !== original) await replace(index, updated);
+}
+async function save(root, cwd, input) {
+  const { card, title, summary, content, expected, scope } = input;
+  if (scope !== "project" && scope !== "global")
+    throw Error("Choose project or global scope");
+  if (typeof card !== "string" || !card.endsWith(".md") || !card.slice(0, -3).split("/").every(safeName))
+    throw Error("Use a relative lowercase Markdown card path");
+  if (typeof title !== "string" || !title.trim() || /[\[\]\\\r\n]/.test(title) || typeof summary !== "string" || !summary.trim() || /[\r\n]/.test(summary) || typeof content !== "string" || !content.trim() || typeof expected !== "string" || !/^(?:new|[a-f0-9]{64})$/.test(expected))
+    throw Error(
+      "Expected a title, one-line summary, Markdown content and previous SHA-256 or new"
+    );
+  if (card.split("/").some((part) => part.toLowerCase() === "memory.md"))
+    throw Error("Choose a card, not an index");
+  await privateDir(root);
+  return locked(root, async () => {
+    const r = scope === "project" ? await resolve(root, cwd) : null;
+    if (scope === "project" && !r?.slot) throw Error("No unique project slot");
+    const dir = r ? projectDir(root, r.slot) : path7.join(root, "global");
+    const file = await direct(root, dir, path7.join(dir, ...card.split("/")));
+    const current = await exists(file) ? digest(await fs7.readFile(file)) : "new";
+    const revision = digest(content);
+    if (current !== expected && current !== revision)
+      throw Error("Card changed; reread before retrying");
+    await privateDir(path7.dirname(file));
+    if (current !== revision) await replace(file, content, current === "new");
+    let folder2 = path7.dirname(file);
+    await updateEntry(
+      root,
+      dir,
+      path7.join(folder2, "MEMORY.md"),
+      path7.basename(file),
+      title,
+      summary
+    );
+    while (folder2 !== dir) {
+      const parent = path7.dirname(folder2);
+      const name = path7.basename(folder2);
+      const parentIndex = path7.join(parent, "MEMORY.md");
+      await ensureFolderEntry(root, dir, parentIndex, name, name + " notes.");
+      folder2 = parent;
+    }
+    if (r?.identity)
+      await recordIdentity(root, await readRegistry(root), r.slot, r.identity);
+    return { file, revision };
+  });
+}
+async function ensureFolderEntry(root, dir, index, folder2, summary) {
+  await updateEntry(
+    root,
+    dir,
+    index,
+    folder2 + "/MEMORY.md",
+    folder2,
+    summary,
+    true
+  );
+}
+
+// src/import-claude.ts
+var folder = "claude-import";
+var encodePath = (name) => name.split("/").map(
+  (part) => encodeURIComponent(part).replace(
+    /[()]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16)
+  )
+).join("/");
+async function importClaude(root, cwd, from, apply) {
+  const source = await fs8.realpath(from);
+  if (!(await fs8.lstat(from)).isDirectory() || within(source, root) || within(root, source))
+    throw Error("Choose a separate, direct source directory");
+  const initial = await resolve(root, cwd);
+  if (!initial.slot || !initial.identity)
+    throw Error("Import needs a unique project workspace");
+  const dir = projectDir(root, initial.slot);
+  const target = path8.join(dir, folder);
+  const cards = /* @__PURE__ */ new Map();
+  const issues = [], skipped = [];
+  const spellings = /* @__PURE__ */ new Set();
+  let bytes = 0, entries = 0;
+  async function visit(relative) {
+    for await (const item of await fs8.opendir(path8.join(source, relative))) {
+      if (++entries > 4096) throw Error("Source exceeds 4096 entries");
+      const name = relative ? relative + "/" + item.name : item.name;
+      const src = path8.join(source, name);
+      const st = await fs8.lstat(src);
+      if (item.name.startsWith(".") || !relative && /^(?:team|team-memory)$/i.test(item.name) || st.isSymbolicLink() || !st.isDirectory() && (!st.isFile() || !/\.md$/i.test(name))) {
+        skipped.push(name);
+        continue;
+      }
+      if (/[\x00-\x1f<>:"\\|?*]/.test(item.name) || /[. ]$/.test(item.name) || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(item.name)) {
+        issues.push("Nonportable name: " + name);
+        continue;
+      }
+      const folded = name.normalize("NFC").toLowerCase();
+      if (spellings.has(folded)) {
+        issues.push("Name collision: " + name);
+        continue;
+      }
+      spellings.add(folded);
+      if (st.isDirectory()) {
+        await visit(name);
+        continue;
+      }
+      if (!st.isFile() || st.nlink !== 1 || st.size > 2 * 1024 * 1024) {
+        skipped.push(name);
+        continue;
+      }
+      bytes += st.size;
+      if (bytes > 16 * 1024 * 1024) throw Error("Import exceeds 16 MiB");
+      const data = await fs8.readFile(src);
+      try {
+        new TextDecoder("utf-8", { fatal: true }).decode(data);
+      } catch {
+        issues.push("Invalid UTF-8: " + name);
+        continue;
+      }
+      if (data.includes(0)) {
+        issues.push("Binary file: " + name);
+        continue;
+      }
+      cards.set(name, data);
+    }
+  }
+  await visit("");
+  for (const [name, data] of cards) {
+    for (const match of data.toString("utf8").matchAll(/\[(?:\\.|[^\]\\\n])*\]\((<[^>\n]+>|[^)\n]+)\)/g)) {
+      const raw = match[1].replace(/^<|>$/g, "").split("#")[0];
+      if (!raw || /^https?:\/\//i.test(raw)) continue;
+      let ref;
+      try {
+        ref = decodeURIComponent(raw);
+      } catch {
+        issues.push("Invalid link encoding in " + name);
+        continue;
+      }
+      const dest = path8.posix.join(path8.posix.dirname(name), ref);
+      if (/^[a-z][a-z\d+.-]*:|^[\\/]|\\/i.test(ref) || dest === ".." || dest.startsWith("../") || path8.posix.basename(name) === "MEMORY.md" && !cards.has(dest))
+        issues.push("Unresolved or external file reference in " + name);
+    }
+  }
+  async function plan() {
+    const conflicts = [...issues], pending = [];
+    let identical = 0;
+    for (const [name, content] of cards) {
+      let dest;
+      try {
+        dest = await direct(root, target, path8.join(target, "notes", name));
+      } catch {
+        conflicts.push("Unsafe or incompatible destination: " + name);
+        continue;
+      }
+      if (!await exists(dest)) pending.push(name);
+      else if ((await fs8.readFile(dest)).equals(content)) identical++;
+      else conflicts.push("Different destination: " + name);
+    }
+    return {
+      source,
+      workspace: initial.identity.workspace,
+      slot: initial.slot,
+      target,
+      files: cards.size,
+      identical,
+      pending,
+      skipped,
+      conflicts
+    };
+  }
+  if (!apply) return plan();
+  const preview = await plan();
+  if (preview.conflicts.length)
+    throw Error("Import conflicts; review the preview");
+  if (!cards.size) return { ...preview, copied: 0 };
+  await privateDir(root);
+  return locked(root, async () => {
+    const current = await resolve(root, cwd);
+    if (!current.identity || current.slot !== initial.slot)
+      throw Error("Workspace identity changed");
+    const report = await plan();
+    if (report.conflicts.length)
+      throw Error("Import conflicts; review the preview");
+    const index = await direct(root, target, path8.join(target, "MEMORY.md"));
+    const parentIndex = await direct(root, dir, path8.join(dir, "MEMORY.md"));
+    const original = await exists(index) ? await fs8.readFile(index, "utf8") : "";
+    const indexed = new Set(original.split(/\r?\n/).map(entryTarget));
+    const rows = [...cards.keys()].sort().flatMap((name) => {
+      const ref = "notes/" + encodePath(name);
+      if (indexed.has(ref)) return [];
+      return ["- [" + name.replace(/[\[\]\\]/g, "\\$&") + "](" + ref + ")"];
+    });
+    for (const name of report.pending) {
+      const dest = path8.join(target, "notes", name);
+      await privateDir(path8.dirname(dest));
+      await replace(dest, cards.get(name), true);
+    }
+    if (rows.length)
+      await replace(
+        index,
+        original + (original && !original.endsWith("\n") ? "\n" : "") + rows.join("\n") + "\n"
+      );
+    await ensureFolderEntry(
+      root,
+      dir,
+      parentIndex,
+      folder,
+      "Imported Claude Code project notes."
+    );
+    await recordIdentity(
+      root,
+      await readRegistry(root),
+      current.slot,
+      current.identity
+    );
+    return { ...report, copied: report.pending.length };
+  });
+}
+
+// src/cli.ts
+var [cmd, ...args] = process.argv.slice(2);
+var usage = "Usage: snapshot|status|resolve [workspace]; doctor; link SLOT [workspace]; archive BRANCH [workspace]; save [workspace] < JSON; import-claude --from DIR --workspace DIR [--apply]";
+function positional(min, max) {
+  if (args.length < min || args.length > max || args.some((v) => !v.trim() || v.startsWith("-")))
+    throw Error(usage);
+}
+async function startupText() {
+  const timer = setTimeout(() => {
+    process.stderr.write("agy-memmark: snapshot timed out\n");
+    process.exit(0);
+  }, 3500);
+  try {
+    const msg = await snapshot(await config(), path9.resolve(args[0] ?? "."));
+    process.stdout.write(msg);
+  } catch {
+    process.stderr.write(
+      "agy-memmark: snapshot unavailable; check status and doctor\n"
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function run2() {
+  if (cmd === "session-start" || cmd === "pre-tool-use") {
+    positional(0, 0);
+    return hook(cmd);
+  }
+  if (cmd === "snapshot") {
+    positional(0, 1);
+    return startupText();
+  }
+  const c = await config();
+  if (cmd === "import-claude") {
+    const { values } = parseArgs({
+      args,
+      options: {
+        from: { type: "string" },
+        workspace: { type: "string" },
+        apply: { type: "boolean" }
+      }
+    });
+    if (!values.from?.trim() || !values.workspace?.trim()) throw Error(usage);
+    return importClaude(
+      c.root,
+      path9.resolve(values.workspace),
+      path9.resolve(values.from),
+      !!values.apply
+    );
+  }
+  if (cmd === "doctor") {
+    positional(0, 0);
+    const report = await doctor(c.root);
+    if (!report.ok) process.exitCode = 1;
+    return report;
+  }
+  if (cmd === "link" || cmd === "archive") {
+    positional(1, 2);
+    const cwd2 = path9.resolve(args[1] ?? ".");
+    return cmd === "link" ? register(c.root, await resolve(c.root, cwd2), args[0]) : archive(c.root, cwd2, args[0]);
+  }
+  positional(0, 1);
+  const cwd = path9.resolve(args[0] ?? ".");
+  if (cmd === "save") {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) throw Error("Save exceeds 2 MiB");
+      chunks.push(chunk);
+    }
+    return save(
+      c.root,
+      cwd,
+      JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    );
+  }
+  if (cmd !== "resolve" && cmd !== "status") throw Error(usage);
+  const r = await resolve(c.root, cwd);
+  return cmd === "status" ? { ...c, ...r, ...memoryPaths(c, r) } : r;
+}
+try {
+  const result = await run2();
+  if (result !== void 0)
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+} catch (error) {
+  console.error(
+    "agy-memmark:",
+    error instanceof SyntaxError ? "Invalid JSON" : error instanceof Error ? error.message : "Failed"
+  );
+  process.exitCode = 1;
+}

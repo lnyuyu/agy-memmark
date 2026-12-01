@@ -1,0 +1,37 @@
+{
+  "name": "agy-memmark",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/cli.mjs",
+    "test": "npm run build && node --test",
+    "validate": "agy plugin validate --strict ."
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "~5.9.0"
+  },
+  "author": {
+    "name": "lnyuyu",
+    "url": "https://github.com/lnyuyu"
+  },
+  "homepage": "https://github.com/lnyuyu/agy-memmark",
+  "repository": "https://github.com/lnyuyu/agy-memmark",
+  "license": "MIT",
+  "files": [
+    "assets/logo.svg",
+    "dist/cli.mjs",
+    "hooks.json",
+    "plugin.json",
+    "rules",
+    "skills",
+    "scripts/install.mjs",
+    "README.zh-CN.md",
+    "LICENSE"
+  ]
+}

@@ -1,0 +1,17 @@
+node_modules/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+*.tmp
+*.tgz
+coverage/
+.npm/
+backups/
+config.local.json
+registry.json
+.registry.lock/
+/.gemini/
+/memory/
