@@ -103,6 +103,8 @@ Use a platform-native absolute path. `AGY_MEMMARK_ROOT` and `AGY_MEMMARK_AUTO_AP
 
 ### Permission Gate Notes
 
+After a successful native `write_file` or `edit_file` in the current project's Markdown slot, `PostToolUse` records the workspace and available Git identity in `registry.json`. A busy lock defers binding until another successful project write. Reads and session startup leave the registry untouched.
+
 AGY auto-approves eligible native Markdown operations only inside the resolved `global/` and current project scope, subject to the host's explicit user rules. Ordinary workspace files pass straight through to the host (`allow`). Unsafe paths inside the controlled store tree are denied when the gate is enabled. Keep the store directory under your exclusive user account. Installed hooks bind the absolute Node executable used at install time—re-run `node scripts/install.mjs` if you move Node. Direct Marketplace loading uses the host `PATH` for `node` (and `git` on first-time remote resolution).
 
 ## Share the Same Notebook Across Other Agents

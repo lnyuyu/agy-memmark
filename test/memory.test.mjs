@@ -135,7 +135,15 @@ for (const first of ["MEMORY.md", "nested/card.md"])
         await fs.stat(path.join(f.root, "registry.json")).catch(() => null),
         null,
       );
-      await f.run(["link", old.slot, sub]);
+      await f.run(["post-tool-use"], {
+        hookEventName: "PostToolUse",
+        cwd: sub,
+        workspacePaths: [wt],
+        toolCall: {
+          name: "write_file",
+          args: { Path: path.join(f.root, "projects", old.slot, first) },
+        },
+      });
       const msg = JSON.stringify(await f.run(["status", sub]));
       assert.ok(msg.includes(old.slot));
       assert.match(msg, /b-feat-a--/);
@@ -150,6 +158,129 @@ for (const first of ["MEMORY.md", "nested/card.md"])
       ]);
     },
   );
+test("native writes bind a directory slot, then bind Git and reuse it without spawning Git", async (t) => {
+  const f = await fixture(t);
+  const { slot } = await f.res();
+  const file = path.join(f.root, "projects", slot, "decisions", "offline.md");
+  const registry = path.join(f.root, "registry.json");
+  const post = (cwd, name, opts) =>
+    f.run(
+      ["post-tool-use"],
+      {
+        hookEventName: "PostToolUse",
+        cwd,
+        workspacePaths: [cwd],
+        toolCall: { name, args: { Path: file } },
+      },
+      opts,
+    );
+  await data(file, "Keep the last response.");
+  assert.deepEqual(await post(f.work, "write_file"), {});
+  assert.deepEqual(
+    JSON.parse(await fs.readFile(registry)).projects[slot].workspaceDirs,
+    [f.work],
+  );
+  f.git(f.work, "init", "-qb", "main");
+  f.git(
+    f.work,
+    "remote",
+    "add",
+    "origin",
+    "https://github.com/example/project.git",
+  );
+  f.git(f.work, "commit", "--allow-empty", "-qm", "fixture");
+  await fs.appendFile(file, "\nOffline clients need it.");
+  assert.deepEqual(
+    await post(f.work, "edit_file", { env: { AGY_MEMMARK_AUTO_APPROVE: "0" } }),
+    {},
+  );
+  const wt = path.join(f.base, "worktree");
+  f.git(f.work, "worktree", "add", "-qb", "feat/offline", wt);
+  const log = path.join(f.base, "git-calls.log");
+  const probe = path.join(f.base, "count-git.cjs");
+  await data(
+    probe,
+    `const proto = require("node:child_process").ChildProcess.prototype;
+const spawn = proto.spawn;
+proto.spawn = function(opts) {
+  if (opts.file === "git") require("node:fs").appendFileSync(process.env.TEST_GIT_LOG, "git\\n");
+  return spawn.call(this, opts);
+};`,
+  );
+  const opts = {
+    env: {
+      NODE_OPTIONS: '--require "' + probe.replaceAll("\\", "/") + '"',
+      TEST_GIT_LOG: log,
+    },
+  };
+  // An unregistered clone needs an effective remote lookup; confirm the probe sees it.
+  const clone = path.join(f.base, "clone");
+  f.git(f.work, "clone", "-q", f.work, clone);
+  await f.run(["resolve", clone], undefined, opts);
+  assert.ok((await fs.readFile(log, "utf8")).includes("git"));
+  await fs.writeFile(log, "");
+  assert.equal((await f.run(["resolve", wt], undefined, opts)).slot, slot);
+  await fs.appendFile(file, "\nVerified from a linked worktree.");
+  assert.deepEqual(await post(wt, "edit_file", opts), {});
+  await f.session(wt, opts);
+  assert.equal((await f.gate(file, wt, opts)).decision, "auto_approve");
+  assert.equal(await fs.readFile(log, "utf8"), "");
+  const records = JSON.parse(await fs.readFile(registry)).projects;
+  assert.deepEqual(Object.keys(records), [slot]);
+  assert.deepEqual(records[slot].remotes, ["github.com/example/project"]);
+  assert.deepEqual(records[slot].workspaceDirs.sort(), [f.work, wt].sort());
+});
+
+test("post-tool-use ignores unrelated events, unsafe or missing targets and a busy registry", async (t) => {
+  const f = await fixture(t);
+  const dir = path.join(f.root, "projects", (await f.res()).slot);
+  const file = path.join(dir, "card.md");
+  await data(file, "note");
+  await data(path.join(dir, "config.json"), "{}");
+  await data(path.join(f.root, "projects", "other", "card.md"), "other");
+  await data(path.join(f.root, "global", "card.md"), "global");
+  await fs.symlink(f.work, path.join(dir, "outside"), "junction");
+  await data(path.join(f.work, "external.md"), "external");
+  const send = (name, target, extra = {}) =>
+    f.run(["post-tool-use"], {
+      hookEventName: "PostToolUse",
+      cwd: f.work,
+      workspacePaths: [f.work],
+      toolCall: { name, args: { Path: target } },
+      ...extra,
+    });
+  for (const [name, target, extra] of [
+    ["read_file", file],
+    ["write_file", file, { error: "denied" }],
+    ["edit_file", file, { hookEventName: "PreToolUse" }],
+    ["edit_file", path.join(f.work, "external.md")],
+    ["write_file", path.join(f.root, "global", "card.md")],
+    ["write_file", path.join(f.root, "projects", "other", "card.md")],
+    ["write_file", path.join(dir, "absent.md")],
+    ["edit_file", path.join(dir, "config.json")],
+    ["write_file", path.join(dir, "outside", "external.md")],
+    ["write_file", file + path.sep + ".." + path.sep + "card.md"],
+  ])
+    assert.deepEqual(await send(name, target, extra), {});
+  await fs.mkdir(path.join(f.root, ".registry.lock"));
+  const busy = spawnSync(process.execPath, [cli, "post-tool-use"], {
+    env: f.env,
+    encoding: "utf8",
+    input: JSON.stringify({
+      cwd: f.work,
+      toolCall: { name: "edit_file", args: { Path: file } },
+    }),
+  });
+  assert.equal(busy.status, 0);
+  assert.deepEqual(JSON.parse(busy.stdout), {});
+  assert.equal(busy.stderr, "");
+  assert.deepEqual((await fs.readdir(f.root)).sort(), [
+    ".registry.lock",
+    "global",
+    "projects",
+  ]);
+});
+
 test("competing worktrees merge registry aliases, repeated registration leaves bytes intact", async (t) => {
   const f = await fixture(t);
   f.git(f.work, "init", "-q", "-b", "main");

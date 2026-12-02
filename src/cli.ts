@@ -36,7 +36,11 @@ async function startupText() {
   }
 }
 async function run() {
-  if (cmd === "session-start" || cmd === "pre-tool-use") {
+  if (
+    cmd === "session-start" ||
+    cmd === "pre-tool-use" ||
+    cmd === "post-tool-use"
+  ) {
     positional(0, 0);
     return hook(cmd);
   }

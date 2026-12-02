@@ -11,14 +11,21 @@ import {
   projectDir,
   safeName,
 } from "./store.js";
-import { resolve } from "./registry.js";
+import { register, resolve } from "./registry.js";
 import { workspace } from "./identity.js";
 import { render } from "./render.js";
 
 const defer = { decision: "allow" };
 const approve = { decision: "auto_approve" };
+const events = {
+  "session-start": "SessionStart",
+  "pre-tool-use": "PreToolUse",
+  "post-tool-use": "PostToolUse",
+} as const;
+type HookMode = keyof typeof events;
 type Payload = {
   hookEventName?: string;
+  error?: unknown;
   cwd?: string;
   workspacePaths?: string[];
   workspace_paths?: string[];
@@ -74,12 +81,13 @@ async function matchStore(c: Config, file: string) {
     if (i === names.length) return { parent, tail: parts.slice(i) };
   }
 }
-export async function gate(c: Config, p: Payload) {
-  if (
-    !c.autoApprove ||
-    !["read_file", "write_file", "edit_file"].includes(p.toolCall?.name ?? "")
-  )
-    return defer;
+async function checkedTarget(
+  c: Config,
+  p: Payload,
+): Promise<
+  | { decision: string; reason?: string }
+  | { scope: string; slot: string; file: string }
+> {
   const args = p.toolCall?.args;
   const values = ["Path", "path", "TargetFile", "target_file"]
     .filter((k) => args && k in args)
@@ -138,37 +146,63 @@ export async function gate(c: Config, p: Payload) {
         : scope === "projects" && safeName(slot)
           ? projectDir(root, slot)
           : root;
-    await guarded(root, sub, path.join(root, ...tail));
+    const actual = await guarded(root, sub, path.join(root, ...tail));
+    if (
+      !/\.md$/i.test(file) ||
+      (scope !== "global" && !(scope === "projects" && safeName(slot)))
+    )
+      return defer;
+    return { scope, slot, file: actual };
   } catch {
     return {
       decision: "deny",
       reason: "Memory path cannot be safely resolved within its subtree",
     };
   }
-  const [scope, slot] = tail;
+}
+async function gate(c: Config, p: Payload) {
   if (
-    !/\.md$/i.test(file) ||
-    (scope !== "global" && !(scope === "projects" && safeName(slot)))
+    !c.autoApprove ||
+    !["read_file", "write_file", "edit_file"].includes(p.toolCall?.name ?? "")
   )
     return defer;
-  const r = await resolve(root, await workspace(p));
+  const target = await checkedTarget(c, p);
+  if ("decision" in target) return target;
+  const r = await resolve(c.root, await workspace(p));
   if (r.state === "ambiguous") return defer;
-  if (scope === "global") return approve;
-  return r.slot === slot ? approve : defer;
+  return target.scope === "global" || r.slot === target.slot ? approve : defer;
 }
 export async function snapshot(c: Config, cwd: string) {
   return render(c, await resolve(c.root, cwd));
 }
-export async function handle(mode: string, p: Payload) {
+export async function handle(mode: HookMode, p: Payload) {
   const pre = mode === "pre-tool-use";
   if (
     !p ||
     typeof p !== "object" ||
     Array.isArray(p) ||
-    (p.hookEventName &&
-      p.hookEventName !== (pre ? "PreToolUse" : "SessionStart"))
+    (p.hookEventName && p.hookEventName !== events[mode])
   )
     return pre ? defer : {};
+  if (mode === "post-tool-use") {
+    if (
+      p.error ||
+      !["write_file", "edit_file"].includes(p.toolCall?.name ?? "")
+    )
+      return {};
+    const c = await config();
+    const target = await checkedTarget(c, p);
+    if (
+      "decision" in target ||
+      target.scope !== "projects" ||
+      !(await exists(target.file))?.isFile()
+    )
+      return {};
+    const r = await resolve(c.root, await workspace(p));
+    if (r.state === "active" && r.slot === target.slot)
+      await register(c.root, r);
+    return {};
+  }
   const c = await config();
   if (pre) return gate(c, p);
   const msg = await snapshot(c, await workspace(p));
@@ -176,12 +210,19 @@ export async function handle(mode: string, p: Payload) {
     ? { injectSteps: [{ systemMessage: { systemMessage: msg } }] }
     : {};
 }
-export async function hook(mode: string) {
+export async function hook(mode: HookMode) {
   const fallback = mode === "pre-tool-use" ? defer : {};
   let done = false;
+  let processingPost = false;
   function finish(value: unknown) {
     if (done) return;
     done = true;
+    if (processingPost) {
+      // A timeout can deliver the empty response while register still owns the lock.
+      // Let its finally block release the lock before normal process exit.
+      process.stdout.write("{}\n");
+      return;
+    }
     const safety = setTimeout(() => process.exit(0), 150);
     safety.unref();
     process.stdout.write(JSON.stringify(value) + "\n", () => process.exit(0));
@@ -202,6 +243,7 @@ export async function hook(mode: string) {
     }
     clearTimeout(input);
     const payload = JSON.parse(Buffer.concat(parts).toString("utf8"));
+    processingPost = mode === "post-tool-use";
     const value = await handle(mode, payload);
     finish(value);
   } catch (error) {

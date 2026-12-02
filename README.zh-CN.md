@@ -103,6 +103,8 @@ type: project
 
 ### 权限闸门与环境说明
 
+AGY 用原生 `write_file` 或 `edit_file` 成功写入当前项目槽位的 Markdown 后，`PostToolUse` 会把工作区和可识别的 Git 身份登记到 `registry.json`。锁被占用时跳过本次登记，下次成功写入项目记忆时再试。读取与会话启动保持只读。
+
 AGY 仅对经校验且位于允许范围（`global/` 与当前项目槽位）内的原生 Markdown 读写返回自动批准，并始终服从宿主的显式用户规则；普通工作区源码操作原样交回宿主；受控目录内的不安全路径在门卫启用时会被拒绝。请确保记忆目录归本机当前用户独占。通过 `install.mjs` 安装的副本会把当前 Node 绝对路径写入 `hooks.json`，迁移 Node 安装位置后重新执行一次安装即可；通过 Marketplace 直接加载时依赖宿主 `PATH` 中的 `node` 与首次解析远端所需的 `git`。
 
 ## 接入其他 Agent 共享记忆

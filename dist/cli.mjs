@@ -450,7 +450,7 @@ function add(registry, slot, id) {
   registry.version = 2;
   return upgraded || before !== JSON.stringify(r);
 }
-async function locked(root, work) {
+async function locked(root, work, onBusy) {
   const lock = path3.join(root, ".registry.lock");
   const deadline = Date.now() + 650;
   for (; ; ) {
@@ -459,6 +459,7 @@ async function locked(root, work) {
       break;
     } catch (e) {
       if (code(e) !== "EEXIST") throw e;
+      if (onBusy) return onBusy();
       if (Date.now() >= deadline)
         throw Error("Registry lock busy; inspect with doctor");
       await new Promise((r) => setTimeout(r, 20));
@@ -503,16 +504,23 @@ async function register(root, initial, explicit) {
     throw Error("link requires an existing Markdown slot");
   const registry = await readRegistry(root);
   if (!explicit && !add(registry, initial.slot, id)) return initial;
-  return locked(root, async () => {
-    const latest = await readRegistry(root);
-    const resolved = await choose(root, latest, id);
-    if (!explicit && resolved.state !== "active") return resolved;
-    const slot = explicit ?? resolved.slot;
-    if (explicit && resolved.candidates.some((other) => other !== slot))
-      throw Error("Conflicting slots; reconcile their content before linking");
-    await recordIdentity(root, latest, slot, id);
-    return { ...resolved, slot, state: "active" };
-  });
+  return locked(
+    root,
+    async () => {
+      const latest = await readRegistry(root);
+      const resolved = await choose(root, latest, id);
+      if (!explicit && (resolved.state !== "active" || resolved.slot !== initial.slot))
+        return resolved;
+      const slot = explicit ?? resolved.slot;
+      if (explicit && resolved.candidates.some((other) => other !== slot))
+        throw Error(
+          "Conflicting slots; reconcile their content before linking"
+        );
+      await recordIdentity(root, latest, slot, id);
+      return { ...resolved, slot, state: "active" };
+    },
+    explicit ? void 0 : () => initial
+  );
 }
 async function recordIdentity(root, registry, slot, id) {
   if (add(registry, slot, id))
@@ -849,6 +857,11 @@ async function render(c, r) {
 // src/hooks.ts
 var defer = { decision: "allow" };
 var approve = { decision: "auto_approve" };
+var events = {
+  "session-start": "SessionStart",
+  "pre-tool-use": "PreToolUse",
+  "post-tool-use": "PostToolUse"
+};
 var windows = process.platform === "win32";
 var separators = windows ? /[\\/]+/ : /\/+/;
 var sameName = (a, b) => windows || process.platform === "darwin" ? a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase() : a === b;
@@ -878,9 +891,7 @@ async function matchStore(c, file) {
     if (i === names.length) return { parent, tail: parts.slice(i) };
   }
 }
-async function gate(c, p) {
-  if (!c.autoApprove || !["read_file", "write_file", "edit_file"].includes(p.toolCall?.name ?? ""))
-    return defer;
+async function checkedTarget(c, p) {
   const args2 = p.toolCall?.args;
   const values = ["Path", "path", "TargetFile", "target_file"].filter((k) => args2 && k in args2).map((k) => args2[k]);
   const file = values[0];
@@ -911,8 +922,8 @@ async function gate(c, p) {
         if (!part) break;
         const folded = part.toLowerCase();
         if (part !== folded && (i === 0 ? ["projects", "global"].includes(folded) : safeName(folded))) {
-          const actual = await exists(path6.join(dir, part));
-          if (actual && await exists(path6.join(dir, folded))) {
+          const actual2 = await exists(path6.join(dir, part));
+          if (actual2 && await exists(path6.join(dir, folded))) {
             const a = await fs6.lstat(path6.join(dir, part), { bigint: true });
             const b = await fs6.lstat(path6.join(dir, folded), { bigint: true });
             if (a.dev === b.dev && a.ino === b.ino) tail[i] = folded;
@@ -920,30 +931,47 @@ async function gate(c, p) {
         }
       }
     }
-    const [scope2, slot2] = tail;
-    const sub = scope2 === "global" ? path6.join(root, "global") : scope2 === "projects" && safeName(slot2) ? projectDir(root, slot2) : root;
-    await guarded(root, sub, path6.join(root, ...tail));
+    const [scope, slot] = tail;
+    const sub = scope === "global" ? path6.join(root, "global") : scope === "projects" && safeName(slot) ? projectDir(root, slot) : root;
+    const actual = await guarded(root, sub, path6.join(root, ...tail));
+    if (!/\.md$/i.test(file) || scope !== "global" && !(scope === "projects" && safeName(slot)))
+      return defer;
+    return { scope, slot, file: actual };
   } catch {
     return {
       decision: "deny",
       reason: "Memory path cannot be safely resolved within its subtree"
     };
   }
-  const [scope, slot] = tail;
-  if (!/\.md$/i.test(file) || scope !== "global" && !(scope === "projects" && safeName(slot)))
+}
+async function gate(c, p) {
+  if (!c.autoApprove || !["read_file", "write_file", "edit_file"].includes(p.toolCall?.name ?? ""))
     return defer;
-  const r = await resolve(root, await workspace(p));
+  const target = await checkedTarget(c, p);
+  if ("decision" in target) return target;
+  const r = await resolve(c.root, await workspace(p));
   if (r.state === "ambiguous") return defer;
-  if (scope === "global") return approve;
-  return r.slot === slot ? approve : defer;
+  return target.scope === "global" || r.slot === target.slot ? approve : defer;
 }
 async function snapshot(c, cwd) {
   return render(c, await resolve(c.root, cwd));
 }
 async function handle(mode, p) {
   const pre = mode === "pre-tool-use";
-  if (!p || typeof p !== "object" || Array.isArray(p) || p.hookEventName && p.hookEventName !== (pre ? "PreToolUse" : "SessionStart"))
+  if (!p || typeof p !== "object" || Array.isArray(p) || p.hookEventName && p.hookEventName !== events[mode])
     return pre ? defer : {};
+  if (mode === "post-tool-use") {
+    if (p.error || !["write_file", "edit_file"].includes(p.toolCall?.name ?? ""))
+      return {};
+    const c2 = await config();
+    const target = await checkedTarget(c2, p);
+    if ("decision" in target || target.scope !== "projects" || !(await exists(target.file))?.isFile())
+      return {};
+    const r = await resolve(c2.root, await workspace(p));
+    if (r.state === "active" && r.slot === target.slot)
+      await register(c2.root, r);
+    return {};
+  }
   const c = await config();
   if (pre) return gate(c, p);
   const msg = await snapshot(c, await workspace(p));
@@ -952,9 +980,14 @@ async function handle(mode, p) {
 async function hook(mode) {
   const fallback = mode === "pre-tool-use" ? defer : {};
   let done = false;
+  let processingPost = false;
   function finish(value) {
     if (done) return;
     done = true;
+    if (processingPost) {
+      process.stdout.write("{}\n");
+      return;
+    }
     const safety = setTimeout(() => process.exit(0), 150);
     safety.unref();
     process.stdout.write(JSON.stringify(value) + "\n", () => process.exit(0));
@@ -975,6 +1008,7 @@ async function hook(mode) {
     }
     clearTimeout(input);
     const payload = JSON.parse(Buffer.concat(parts).toString("utf8"));
+    processingPost = mode === "post-tool-use";
     const value = await handle(mode, payload);
     finish(value);
   } catch (error) {
@@ -1261,7 +1295,7 @@ async function startupText() {
   }
 }
 async function run2() {
-  if (cmd === "session-start" || cmd === "pre-tool-use") {
+  if (cmd === "session-start" || cmd === "pre-tool-use" || cmd === "post-tool-use") {
     positional(0, 0);
     return hook(cmd);
   }

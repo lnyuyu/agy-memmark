@@ -55,27 +55,37 @@ try {
       (_, i) => "- [本地经验卡片 " + i + "](topic-" + i + ".md)",
     ).join("\n"),
   );
-  function measure(event) {
+  const commands = {
+    SessionStart: "session-start",
+    PreToolUse: "pre-tool-use",
+    PostToolUse: "post-tool-use",
+  };
+  function measure(event, target = file) {
     const session = event === "SessionStart";
+    const post = event === "PostToolUse";
     const input = JSON.stringify({
       hookEventName: event,
       cwd,
       workspacePaths: [cwd],
       toolCall: session
         ? undefined
-        : { name: "read_file", args: { Path: file } },
+        : { name: post ? "write_file" : "read_file", args: { Path: target } },
     });
     const begin = performance.now();
     const r = spawnSync(
       process.execPath,
-      ["--require", preload, cli, session ? "session-start" : "pre-tool-use"],
+      ["--require", preload, cli, commands[event]],
       { env, input },
     );
     const ms = performance.now() - begin,
       output = JSON.parse(r.stdout);
     if (
       r.status ||
-      !(session ? output.injectSteps : output.decision === "auto_approve")
+      !(session
+        ? output.injectSteps
+        : post
+          ? JSON.stringify(output) === "{}"
+          : output.decision === "auto_approve")
     )
       throw Error("Unexpected hook response");
     return {
@@ -85,10 +95,14 @@ try {
     };
   }
   const report = { node: process.version, platform: process.platform };
-  for (const name of ["PreToolUse", "SessionStart"])
+  for (const name of Object.keys(commands))
     report[name] = { firstUnregistered: measure(name) };
-  execFileSync(process.execPath, [cli, "link", slot, cwd], { env });
-  for (const name of ["PreToolUse", "SessionStart"]) {
+  await fs.access(path.join(root, "registry.json"));
+  report.PostToolUse.workspaceFile = measure(
+    "PostToolUse",
+    path.join(cwd, "README.md"),
+  );
+  for (const name of Object.keys(commands)) {
     const measurements = Array.from({ length: 25 }, () => measure(name)).sort(
       (a, b) => a.ms - b.ms,
     );

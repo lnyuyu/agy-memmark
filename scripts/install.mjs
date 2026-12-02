@@ -143,7 +143,9 @@ async function install() {
           const spec = hooks[name];
           for (const handler of [
             ...spec.SessionStart,
-            ...spec.PreToolUse.flatMap((entry) => entry.hooks),
+            ...[...spec.PreToolUse, ...spec.PostToolUse].flatMap(
+              (entry) => entry.hooks,
+            ),
           ]) {
             if (!handler.command.startsWith("node ./dist/cli.mjs "))
               throw Error("Unexpected hook command");

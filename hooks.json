@@ -18,6 +18,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/cli.mjs post-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

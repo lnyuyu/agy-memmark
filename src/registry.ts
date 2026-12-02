@@ -154,7 +154,11 @@ function add(registry: Registry, slot: string, id: Identity) {
   registry.version = 2;
   return upgraded || before !== JSON.stringify(r);
 }
-export async function locked<T>(root: string, work: () => Promise<T>) {
+export async function locked<T>(
+  root: string,
+  work: () => Promise<T>,
+  onBusy?: () => T,
+) {
   const lock = path.join(root, ".registry.lock");
   const deadline = Date.now() + 650;
   for (;;) {
@@ -163,6 +167,7 @@ export async function locked<T>(root: string, work: () => Promise<T>) {
       break;
     } catch (e) {
       if (code(e) !== "EEXIST") throw e;
+      if (onBusy) return onBusy();
       if (Date.now() >= deadline)
         throw Error("Registry lock busy; inspect with doctor");
       await new Promise((r) => setTimeout(r, 20));
@@ -217,16 +222,26 @@ export async function register(
     throw Error("link requires an existing Markdown slot");
   const registry = await readRegistry(root);
   if (!explicit && !add(registry, initial.slot, id)) return initial;
-  return locked(root, async () => {
-    const latest = await readRegistry(root);
-    const resolved = await choose(root, latest, id);
-    if (!explicit && resolved.state !== "active") return resolved;
-    const slot = explicit ?? resolved.slot;
-    if (explicit && resolved.candidates.some((other) => other !== slot))
-      throw Error("Conflicting slots; reconcile their content before linking");
-    await recordIdentity(root, latest, slot, id);
-    return { ...resolved, slot, state: "active" as const };
-  });
+  return locked(
+    root,
+    async () => {
+      const latest = await readRegistry(root);
+      const resolved = await choose(root, latest, id);
+      if (
+        !explicit &&
+        (resolved.state !== "active" || resolved.slot !== initial.slot)
+      )
+        return resolved;
+      const slot = explicit ?? resolved.slot;
+      if (explicit && resolved.candidates.some((other) => other !== slot))
+        throw Error(
+          "Conflicting slots; reconcile their content before linking",
+        );
+      await recordIdentity(root, latest, slot, id);
+      return { ...resolved, slot, state: "active" as const };
+    },
+    explicit ? undefined : () => initial,
+  );
 }
 
 // Caller holds the store lock, which also serializes card and index writes.

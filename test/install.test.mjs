@@ -66,9 +66,11 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
   const hooks = JSON.parse(
     await fs.readFile(path.join(target, "hooks.json"), "utf8"),
   )["agy-memmark"];
+  assert.equal(hooks.PostToolUse[0].matcher, "write_file|edit_file");
   for (const [handler, expect] of [
     [hooks.SessionStart[0], {}],
     [hooks.PreToolUse[0].hooks[0], { decision: "allow" }],
+    [hooks.PostToolUse[0].hooks[0], {}],
   ]) {
     const r = spawnSync(handler.command, {
       shell: true,
