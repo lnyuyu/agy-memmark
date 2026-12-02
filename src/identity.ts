@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   absoluteFile,
+  code,
   exists,
   physicalDirectory,
   projected,
@@ -14,6 +15,7 @@ import {
 } from "./store.js";
 
 const run = promisify(execFile);
+export class GitUnavailableError extends Error {}
 async function git(cwd: string, args: string[]) {
   try {
     const { stdout } = await run(
@@ -32,7 +34,11 @@ async function git(cwd: string, args: string[]) {
       },
     );
     return stdout.trim();
-  } catch {
+  } catch (error) {
+    if (args[0] === "remote" && code(error) === "ENOENT")
+      throw new GitUnavailableError(
+        "Cannot verify project origin. Check that git is on the Antigravity host PATH.",
+      );
     return "";
   }
 }
@@ -122,27 +128,40 @@ export type Identity = {
   branch: string;
   git: boolean;
 };
-export async function workspace(payload: {
-  cwd?: unknown;
-  workspacePaths?: unknown;
-  workspace_paths?: unknown;
-}) {
+export type WorkspaceInput =
+  | string
+  | { cwd?: unknown; workspacePaths?: unknown; workspace_paths?: unknown };
+async function workspace(input: WorkspaceInput) {
+  const payload = typeof input === "string" ? { cwd: input } : input;
   const roots = payload.workspacePaths ?? payload.workspace_paths;
   const paths: string[] = Array.isArray(roots)
     ? roots.filter((p: unknown) => typeof p === "string" && absoluteFile(p))
     : [];
-  if (typeof payload.cwd === "string" && absoluteFile(payload.cwd)) {
-    if (!paths.length) return payload.cwd;
-    const cwd = await physicalDirectory(payload.cwd);
-    for (const p of paths) {
-      if (within(await physicalDirectory(p), cwd)) return cwd;
-    }
-    return "";
+  if (typeof payload.cwd !== "string" || !absoluteFile(payload.cwd)) {
+    if (paths.length !== 1) return;
+    const cwd = await physicalDirectory(paths[0]);
+    return { cwd, workspaceRoot: cwd };
   }
-  return paths.length === 1 ? paths[0] : "";
+  const cwd = await physicalDirectory(payload.cwd);
+  if (!paths.length) return { cwd, workspaceRoot: cwd };
+  let workspaceRoot = "";
+  for (const p of paths) {
+    let candidate: string;
+    try {
+      candidate = await physicalDirectory(p);
+    } catch (error) {
+      if (code(error) === "ENOENT" || code(error) === "ENOTDIR") continue;
+      throw error;
+    }
+    if (candidate === cwd) return { cwd, workspaceRoot: cwd };
+    const prefix = candidate.endsWith(path.sep) ? candidate : candidate + path.sep;
+    if (candidate.length > workspaceRoot.length && cwd.startsWith(prefix))
+      workspaceRoot = candidate;
+  }
+  if (workspaceRoot) return { cwd, workspaceRoot };
 }
 export async function identify(
-  cwd: string,
+  input: WorkspaceInput,
   store: string,
   known: {
     commonDirs: string[];
@@ -150,12 +169,15 @@ export async function identify(
     rootCommits: string[];
   }[] = [],
 ): Promise<Identity | null> {
-  if (!cwd || !absoluteFile(cwd)) return null;
-  const start = await physicalDirectory(cwd);
+  const location = await workspace(input);
+  if (!location) return null;
+  const { cwd: start, workspaceRoot } = location;
+  const home = await physicalDirectory(os.homedir());
+  const homeOrRoot = (dir: string) =>
+    dir === home || dir === path.parse(dir).root;
   if (
     !(await fs.stat(start)).isDirectory() ||
-    start === path.parse(start).root ||
-    start === (await physicalDirectory(os.homedir())) ||
+    homeOrRoot(start) ||
     within(store, start) ||
     within(await physicalDirectory(os.tmpdir()), start) ||
     within(await projected(path.join(os.homedir(), ".gemini")), start) ||
@@ -164,8 +186,8 @@ export async function identify(
   )
     return null;
   const result: Identity = {
-    workspace: start,
-    main: start,
+    workspace: workspaceRoot,
+    main: workspaceRoot,
     common: "",
     remote: "",
     roots: [],
@@ -175,7 +197,7 @@ export async function identify(
   let top = start;
   while (!(await exists(path.join(top, ".git")))) {
     const parent = path.dirname(top);
-    if (parent === top) return result;
+    if (parent === top) return homeOrRoot(workspaceRoot) ? null : result;
     top = parent;
   }
   const marker = path.join(top, ".git");

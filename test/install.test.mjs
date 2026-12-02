@@ -62,7 +62,11 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
   );
   await fs.rm(target, { recursive: true });
   ok();
-  ok();
+  const bomConfig = "\uFEFF{}";
+  await t.test("reinstalls with a UTF-8 BOM in the user config", async () => {
+    await fs.writeFile(path.join(cache, "config.json"), bomConfig);
+    ok();
+  });
   const hooks = JSON.parse(
     await fs.readFile(path.join(target, "hooks.json"), "utf8"),
   )["agy-memmark"];
@@ -102,6 +106,6 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
   );
   assert.equal(
     await fs.readFile(path.join(cache, "config.json"), "utf8"),
-    "{}",
+    bomConfig,
   );
 });

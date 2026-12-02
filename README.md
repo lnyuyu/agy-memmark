@@ -32,6 +32,8 @@ node scripts/install.mjs
 
 Then enable **agy-memmark** in Antigravity's installed plugins and start a new conversation.
 
+If Marketplace hooks appear inactive, check that `node --version` reports Node 20+ in Antigravity's environment. For the first binding of a Git project with an `origin`, check `git --version` on the host's `PATH` too.
+
 To uninstall, run `node scripts/install.mjs --uninstall` from the distribution. The installer removes only its listed plugin files and preserves your notes, configuration, backups, and any user-added files.
 
 ## Notebook Layout & Card Format

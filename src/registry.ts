@@ -15,6 +15,7 @@ import {
   gitSlot,
   identify,
   type Identity,
+  type WorkspaceInput,
 } from "./identity.js";
 
 type RecordSet = {
@@ -129,9 +130,9 @@ async function choose(
     identity: id,
   };
 }
-export async function resolve(root: string, cwd: string) {
+export async function resolve(root: string, workspace: WorkspaceInput) {
   const registry = await readRegistry(root);
-  const id = await identify(cwd, root, Object.values(registry.projects));
+  const id = await identify(workspace, root, Object.values(registry.projects));
   return choose(root, registry, id);
 }
 function add(registry: Registry, slot: string, id: Identity) {

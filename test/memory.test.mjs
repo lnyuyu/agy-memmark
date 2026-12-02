@@ -452,6 +452,24 @@ test("invalid stdin, missing EOF, missing explicit root and slow Git fall back",
   );
   assert.ok(performance.now() - start < 3500);
 });
+test("missing Git reports the host PATH and skips project resolution", async (t) => {
+  const f = await fixture(t);
+  f.git(f.work, "init", "-qb", "main");
+  f.git(f.work, "remote", "add", "origin", "https://example.org/private/project");
+  const env = { PATH: path.join(f.base, "tmp") };
+  const result = spawnSync(process.execPath, [cli, "session-start"], {
+    cwd: f.work,
+    env: { ...f.env, ...env },
+    input: JSON.stringify({ cwd: f.work, workspacePaths: [f.work] }),
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), {});
+  assert.match(result.stderr, /git.*PATH/i);
+  assert.doesNotMatch(result.stderr, /example\.org/);
+  assert.match(await f.run(["status"], undefined, { env, fail: true }), /git.*PATH/i);
+  assert.deepEqual(await fs.readdir(f.root), []);
+});
 test("doctor identifies orphan, missing index target and legacy wiki issue", async (t) => {
   const f = await fixture(t);
   await data(path.join(f.root, "global/a.md"), "[[lost]]");
@@ -487,6 +505,35 @@ test("branch archive preserves content and can be retried", async (t) => {
   );
   await f.run(["archive", "feat/a", f.work]);
   assert.equal((await f.run(["doctor"])).ok, true);
+});
+test("archiving A preserves B's index entry and redirects its cross-references", async (t) => {
+  const f = await fixture(t);
+  f.git(f.work, "init", "-qb", "feat/a");
+  const { branchNote, projectIndex } = await f.run(["status"]);
+  const name = path.basename(branchNote);
+  const branches = path.dirname(branchNote);
+  const active = path.join(branches, "MEMORY.md");
+  const archived = path.join(path.dirname(projectIndex), "archive", "MEMORY.md");
+  const b = (href, details) => `- [B](b.md) — See [A](${href}) and [details](${details}#details).`;
+  const a = (href) => `- [A](${name}) — Follow [B](${href}).`;
+  const c = (href) => `- [C](c.md) — See [A](${href}).`;
+  await data(branchNote, "A");
+  await data(path.join(branches, "b.md"), "B");
+  await data(active, b(name, "./" + name) + "\r\n" + a("b.md") + "\r\n");
+  await data(archived, c("../branches/" + name) + "\n");
+  await data(path.join(path.dirname(archived), "c.md"), "C");
+  await data(projectIndex, `- [Branches](branches/MEMORY.md) — See [A](branches/${name}).\n`);
+  const moved = "../archive/" + name;
+  for (let i = 0; i < 2; i++) {
+    await f.run(["archive", "feat/a"]);
+    assert.equal(await fs.readFile(active, "utf8"), b(moved, moved) + "\r\n");
+    assert.equal(
+      await fs.readFile(archived, "utf8"),
+      c(name) + "\n" + a("../branches/b.md") + "\n",
+    );
+    assert.ok((await fs.readFile(projectIndex, "utf8")).includes(`[A](archive/${name})`));
+    assert.equal((await f.run(["doctor"])).ok, true);
+  }
 });
 test("unborn, detached, nested repositories and worktree branch isolation", async (t) => {
   const f = await fixture(t);
@@ -863,6 +910,33 @@ test("R1: workspace field compatibility and fresh defaults", async (t) => {
     });
     assert.equal(result.decision, selects ? "auto_approve" : "allow");
   }
+});
+
+test("non-Git hooks use the most specific declared workspace from a subdirectory", async (t) => {
+  const f = await fixture(t);
+  const project = path.join(f.work, "nested");
+  const cwd = path.join(project, "src");
+  await fs.mkdir(cwd, { recursive: true });
+  const { projectIndex } = await f.run(["status", project]);
+  await data(projectIndex, "Project decision");
+  const gate = (workspacePaths, file) =>
+    f.run(["pre-tool-use"], {
+      cwd, workspacePaths,
+      toolCall: { name: "edit_file", args: { Path: file } },
+    });
+  for (const workspacePaths of [[f.work, project], [project, f.work]]) {
+    const session = await f.run(["session-start"], { cwd, workspacePaths });
+    assert.ok(session.injectSteps[0].systemMessage.systemMessage.includes(projectIndex));
+    assert.equal(
+      (await gate(workspacePaths, projectIndex)).decision,
+      "auto_approve",
+    );
+  }
+  f.git(cwd, "init", "-qb", "main");
+  const gitIndex = (await f.run(["status", cwd])).projectIndex;
+  assert.notEqual(gitIndex, projectIndex);
+  assert.equal((await gate([project], gitIndex)).decision, "auto_approve");
+  assert.equal((await gate([project], projectIndex)).decision, "allow");
 });
 
 test("snapshot and SessionStart are byte-stable read-only consumers", async (t) => {

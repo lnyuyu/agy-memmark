@@ -10,6 +10,10 @@ import {
 } from "./store.js";
 import { locked, replace, resolve, readRegistry } from "./registry.js";
 import { branchFile } from "./identity.js";
+import { entryTarget } from "./save.js";
+
+const indexLink = /(\[(?:\\.|[^\]\\\n])+\]\()(<[^>\n]+>|[^)\n]+)\)/g;
+const linkPath = (href: string) => href.replace(/^<|>$/g, "").split("#")[0];
 
 export async function doctor(root: string) {
   const files = new Map<string, string>(),
@@ -77,11 +81,9 @@ export async function doctor(root: string) {
   let links = 0;
   for (const [f, body] of files) {
     if (path.basename(f) === "MEMORY.md") {
-      for (const m of body.matchAll(
-        /\[(?:\\.|[^\]\\\n])+\]\((<[^>\n]+>|[^)\n]+)\)/g,
-      )) {
+      for (const m of body.matchAll(indexLink)) {
         links++;
-        const raw = m[1].replace(/^<|>$/g, "").split("#")[0];
+        const raw = linkPath(m[2]);
         if (/^https?:\/\//i.test(raw)) continue;
         let ref: string;
         try {
@@ -127,6 +129,22 @@ export async function doctor(root: string) {
     wikiWarnings: wiki.sort(),
   };
 }
+
+function appendIndexLine(text: string, line: string) {
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  return text + (text && !text.endsWith("\n") ? newline : "") + line + newline;
+}
+
+function relativeLinkTarget(folder: string, raw: string) {
+  try {
+    const ref = decodeURIComponent(raw);
+    if (ref && !/^(?:[a-z][a-z\d+.-]*:|[\\/])/i.test(ref))
+      return path.posix.join(folder, ref);
+  } catch {
+    // Leave malformed links for doctor to report.
+  }
+}
+
 export async function archive(root: string, cwd: string, branch: string) {
   if (
     !branch ||
@@ -158,52 +176,64 @@ export async function archive(root: string, cwd: string, branch: string) {
     if (a && !b) await replace(dst, await fs.readFile(src), true);
     if (a && !(await fs.readFile(src)).equals(await fs.readFile(dst)))
       throw Error("Different archive already exists");
-    const needle = "](" + name + ")";
-    const sourceEntry = (await exists(branchIndex))
-      ? (await fs.readFile(branchIndex, "utf8"))
-          .split(/\r?\n/)
-          .find((line) => line.includes(needle))
-      : undefined;
-    for (const [folder, adding] of [
-      ["archive", true],
-      ["branches", false],
-    ] as const) {
-      const idx = folder === "branches" ? branchIndex : archiveIndex;
-      const old = (await exists(idx)) ? await fs.readFile(idx, "utf8") : "";
-      const lines = old.split(/\r?\n/);
-      if (adding && !lines.some((l) => l.includes(needle)))
-        await replace(
-          idx,
-          old.trimEnd() +
-            "\n" +
-            (sourceEntry ??
-              "- [" + name.slice(0, -3) + needle + " — Archived branch note.") +
-            "\n",
-        );
-      if (!adding && lines.some((l) => l.includes(needle)))
-        await replace(idx, lines.filter((l) => !l.includes(needle)).join("\n"));
+    async function readIndex(file: string) {
+      return (await exists(file)) ? fs.readFile(file, "utf8") : "";
     }
-    const before = (await exists(parentIndex))
-      ? await fs.readFile(parentIndex, "utf8")
-      : "";
-    let current = before;
+    function ownsNote(line: string, folder: string) {
+      const href = entryTarget(line);
+      return href !== undefined &&
+        relativeLinkTarget(folder, linkPath(href)) === folder + "/" + name;
+    }
+    function relocateLinks(line: string, from: string, to = from) {
+      if (!entryTarget(line)) return line;
+      return line.replace(indexLink, (link, label: string, href: string) => {
+        const raw = linkPath(href);
+        const target = relativeLinkTarget(from, raw);
+        if (!target) return link;
+        const moved = target === "branches/" + name;
+        if (!moved && from === to) return link;
+        const relative = moved
+          ? path.posix.relative(to, "archive/" + name)
+          : path.posix.join(path.posix.relative(to, from), raw);
+        return label + href.replace(raw, () => relative) + ")";
+      });
+    }
+
+    const active = await readIndex(branchIndex);
+    const rows = active.split(/(?<=\n)/);
+    const archived = await readIndex(archiveIndex);
+    const archiveRows = archived
+      .split(/(?<=\n)/)
+      .map((line) => relocateLinks(line, "archive"));
+    let updated = archiveRows.join("");
+    if (!archiveRows.some((line) => ownsNote(line, "archive"))) {
+      const source = rows.find((line) => ownsNote(line, "branches"));
+      const line = source
+        ? relocateLinks(source.replace(/\r?\n$/, ""), "branches", "archive")
+        : "- [" + name.slice(0, -3) + "](" + name + ") — Archived branch note.";
+      updated = appendIndexLine(updated, line);
+    }
+    if (updated !== archived) await replace(archiveIndex, updated);
+    const remaining = rows
+      .filter((line) => !ownsNote(line, "branches"))
+      .map((line) => relocateLinks(line, "branches"))
+      .join("");
+    if (remaining !== active) await replace(branchIndex, remaining);
+
+    const before = await readIndex(parentIndex);
+    let current = before
+      .split(/(?<=\n)/)
+      .map((line) => relocateLinks(line, "."))
+      .join("");
     for (const folder of ["branches", "archive"]) {
       const relative = folder + "/MEMORY.md";
       if (
         (await exists(path.join(p, relative))) &&
-        !current.includes("](" + relative + ")")
-      )
-        current =
-          current.trimEnd() +
-          "\n- [" +
-          folder +
-          "](" +
-          relative +
-          ") — " +
-          (folder === "branches"
-            ? "Active branch notes."
-            : "Completed branch notes.") +
-          "\n";
+        !current.split(/\r?\n/).some((line) => entryTarget(line) === relative)
+      ) {
+        const summary = folder === "branches" ? "Active branch notes." : "Completed branch notes.";
+        current = appendIndexLine(current, `- [${folder}](${relative}) — ${summary}`);
+      }
     }
     if (current !== before) await replace(parentIndex, current);
     if (a) await fs.unlink(src);

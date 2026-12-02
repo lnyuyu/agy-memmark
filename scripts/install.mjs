@@ -79,7 +79,7 @@ async function install() {
   if (uninstall && !(await directory(target))) return;
   const configFile = path.join(gemini, "cache", name, "config.json");
   const settings = (await stat(configFile))
-    ? JSON.parse(await fs.readFile(configFile, "utf8"))
+    ? JSON.parse((await fs.readFile(configFile, "utf8")).replace(/^\uFEFF/, ""))
     : {};
   const store =
     process.env.AGY_MEMMARK_ROOT ??

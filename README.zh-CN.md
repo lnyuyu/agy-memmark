@@ -32,6 +32,8 @@ node scripts/install.mjs
 
 随后在 Antigravity「已安装插件」中启用 **agy-memmark**，新开一个会话即可生效。
 
+如果 Marketplace 安装后钩子没有响应，在 Antigravity 的运行环境里执行 `node --version`，确认能找到 Node 20 或更高版本。首次绑定带 `origin` 的 Git 仓库时，也用 `git --version` 确认宿主的 `PATH` 能找到 Git。
+
 卸载时在源码或发布包目录执行 `node scripts/install.mjs --uninstall`：安装器仅按清单移除插件程序文件，完整保留你的记忆文件、配置、备份与额外放入的个人文件。
 
 ## 目录结构与卡片示例

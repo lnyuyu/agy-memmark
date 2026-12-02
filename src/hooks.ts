@@ -12,7 +12,7 @@ import {
   safeName,
 } from "./store.js";
 import { register, resolve } from "./registry.js";
-import { workspace } from "./identity.js";
+import { GitUnavailableError, type WorkspaceInput } from "./identity.js";
 import { render } from "./render.js";
 
 const defer = { decision: "allow" };
@@ -168,12 +168,12 @@ async function gate(c: Config, p: Payload) {
     return defer;
   const target = await checkedTarget(c, p);
   if ("decision" in target) return target;
-  const r = await resolve(c.root, await workspace(p));
+  const r = await resolve(c.root, p);
   if (r.state === "ambiguous") return defer;
   return target.scope === "global" || r.slot === target.slot ? approve : defer;
 }
-export async function snapshot(c: Config, cwd: string) {
-  return render(c, await resolve(c.root, cwd));
+export async function snapshot(c: Config, workspace: WorkspaceInput) {
+  return render(c, await resolve(c.root, workspace));
 }
 export async function handle(mode: HookMode, p: Payload) {
   const pre = mode === "pre-tool-use";
@@ -198,14 +198,14 @@ export async function handle(mode: HookMode, p: Payload) {
       !(await exists(target.file))?.isFile()
     )
       return {};
-    const r = await resolve(c.root, await workspace(p));
+    const r = await resolve(c.root, p);
     if (r.state === "active" && r.slot === target.slot)
       await register(c.root, r);
     return {};
   }
   const c = await config();
   if (pre) return gate(c, p);
-  const msg = await snapshot(c, await workspace(p));
+  const msg = await snapshot(c, p);
   return msg
     ? { injectSteps: [{ systemMessage: { systemMessage: msg } }] }
     : {};
@@ -248,7 +248,9 @@ export async function hook(mode: HookMode) {
     finish(value);
   } catch (error) {
     // Never echo payloads, remote URLs or note contents.
-    if (!(error instanceof SyntaxError))
+    if (error instanceof GitUnavailableError)
+      process.stderr.write("agy-memmark: " + error.message + "\n");
+    else if (!(error instanceof SyntaxError))
       process.stderr.write(
         "agy-memmark: hook unavailable; check storeRoot and run doctor\n",
       );
