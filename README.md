@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="assets/logo.svg" width="88" height="88" alt="agy-memmark logo" />
   <h1>agy-memmark</h1>
   <p><strong>Local Markdown memory for projects and branches — shared across Antigravity, Codex CLI, Claude Code, and custom agents.</strong></p>
   <p>

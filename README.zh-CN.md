@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="assets/logo.svg" width="88" height="88" alt="agy-memmark logo" />
   <h1>agy-memmark</h1>
   <p><strong>面向项目与分支的纯本地 Markdown 跨会话记忆插件 —— 支持 Antigravity、Codex CLI、Claude Code 与自研 Agent 共享同一套透明笔记。</strong></p>
   <p>

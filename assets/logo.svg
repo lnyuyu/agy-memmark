@@ -1,6 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64" role="img" aria-label="Local memory notebook">
-  <rect x="8" y="7" width="48" height="50" rx="8" fill="#22505d" stroke="#98c9c3" stroke-width="2"/>
-  <path d="M19 10v44" stroke="#98c9c3" stroke-width="2"/>
-  <path d="M39 9h9v18l-4.5-3-4.5 3z" fill="#ffd49a"/>
-  <path d="M26 35h20m-20 8h13" fill="none" stroke="#f3f5ed" stroke-linecap="round" stroke-width="3"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="agy-memmark logo">
+  <defs>
+    <linearGradient id="bgBR1" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#161D26"/>
+      <stop offset="1" stop-color="#0B0F15"/>
+    </linearGradient>
+    <linearGradient id="bmBlueRed1" x1="95.5" y1="25.5" x2="95.5" y2="95.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#389BFF"/>
+      <stop offset="0.36" stop-color="#3B6BFF"/>
+      <stop offset="0.68" stop-color="#C83B78"/>
+      <stop offset="1" stop-color="#FF453A"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bgBR1)"/>
+  <rect x="1.5" y="1.5" width="125" height="125" rx="26.5" stroke="#FFFFFF" stroke-opacity="0.1"/>
+  <path d="M36 29H46.5V32.5H50V36H53.5V43H57V50H60.5V60.5H64V57H67.5V50H71V39.5H74.5V43H78V67.5H74.5V74.5H71V85H67.5V88.5H57V81.5H53.5V71H50V64H46.5V57H43V53.5H39.5V57H36V67.5H32.5V78H29V88.5H25.5V92H22V95.5H15V92H18.5V85H22V78H25.5V60.5H29V46.5H32.5V36H36Z" fill="#F3F6FA"/>
+  <path d="M81.5 25.5H99V39.5H102.5V60.5H106V81.5H109.5V95.5H102.5V92H99V95.5H92V85H88.5V64H85V43H81.5Z" fill="url(#bmBlueRed1)"/>
 </svg>
