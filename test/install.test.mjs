@@ -71,16 +71,20 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
     await fs.readFile(path.join(target, "hooks.json"), "utf8"),
   )["agy-memmark"];
   assert.equal(hooks.PostToolUse[0].matcher, "write_file|edit_file");
+  assert.equal(hooks.Stop.length, 1);
+  assert.equal(hooks.Stop[0].timeout, 5);
+  assert.equal(hooks.Stop[0].matcher, undefined);
   for (const [handler, expect] of [
     [hooks.SessionStart[0], {}],
     [hooks.PreToolUse[0].hooks[0], { decision: "allow" }],
     [hooks.PostToolUse[0].hooks[0], {}],
+    [hooks.Stop[0], {}],
   ]) {
     const r = spawnSync(handler.command, {
       shell: true,
       cwd: target,
       env: { ...env, PATH: "" },
-      input: "{}",
+      input: JSON.stringify({ conversationId: "offline-install" }),
       encoding: "utf8",
     });
     assert.equal(r.status, 0, r.stderr);

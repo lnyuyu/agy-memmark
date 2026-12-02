@@ -14,6 +14,7 @@ import {
 import { register, resolve } from "./registry.js";
 import { GitUnavailableError, type WorkspaceInput } from "./identity.js";
 import { render } from "./render.js";
+import { auditStop, recordCard, type StopPayload } from "./audit.js";
 
 const defer = { decision: "allow" };
 const approve = { decision: "auto_approve" };
@@ -21,11 +22,11 @@ const events = {
   "session-start": "SessionStart",
   "pre-tool-use": "PreToolUse",
   "post-tool-use": "PostToolUse",
+  stop: "Stop",
 } as const;
 type HookMode = keyof typeof events;
-type Payload = {
+type Payload = StopPayload & {
   hookEventName?: string;
-  error?: unknown;
   cwd?: string;
   workspacePaths?: string[];
   workspace_paths?: string[];
@@ -184,6 +185,7 @@ export async function handle(mode: HookMode, p: Payload) {
     (p.hookEventName && p.hookEventName !== events[mode])
   )
     return pre ? defer : {};
+  if (mode === "stop") return auditStop(p).catch(() => ({}));
   if (mode === "post-tool-use") {
     if (
       p.error ||
@@ -192,15 +194,13 @@ export async function handle(mode: HookMode, p: Payload) {
       return {};
     const c = await config();
     const target = await checkedTarget(c, p);
-    if (
-      "decision" in target ||
-      target.scope !== "projects" ||
-      !(await exists(target.file))?.isFile()
-    )
+    if ("decision" in target || !(await exists(target.file))?.isFile())
       return {};
-    const r = await resolve(c.root, p);
-    if (r.state === "active" && r.slot === target.slot)
-      await register(c.root, r);
+    const r = target.scope === "projects" ? await resolve(c.root, p) : null;
+    if (r && r.slot !== target.slot) return {};
+    // Cache failure must not interfere with binding an authorized native write.
+    await recordCard(p.conversationId, c.root, target.file).catch(() => {});
+    if (r?.state === "active") await register(c.root, r);
     return {};
   }
   const c = await config();

@@ -107,6 +107,8 @@ type: project
 
 AGY 用原生 `write_file` 或 `edit_file` 成功写入当前项目槽位的 Markdown 后，`PostToolUse` 会把工作区和可识别的 Git 身份登记到 `registry.json`。锁被占用时跳过本次登记，下次成功写入项目记忆时再试。读取与会话启动保持只读。
 
+原生编辑器写入主题卡后，Memmark 会在 `~/.gemini/cache/agy-memmark/pending/` 中为该对话记下卡片路径，跳过索引、分支便签、归档和 Claude 导入目录。正常结束时，Stop 先清除本批记录，再核对卡头字段和索引中的相对链接。有缺项时最多提醒修复一次。续跑、取消或出错时静默清除记录，领取时已超过一天的记录直接丢弃。没有待审卡片的回合跳过记忆库，也不会收到提示。共享 `save` 命令自行维护索引。
+
 AGY 仅对经校验且位于允许范围（`global/` 与当前项目槽位）内的原生 Markdown 读写返回自动批准，并始终服从宿主的显式用户规则；普通工作区源码操作原样交回宿主；受控目录内的不安全路径在门卫启用时会被拒绝。请确保记忆目录归本机当前用户独占。通过 `install.mjs` 安装的副本会把当前 Node 绝对路径写入 `hooks.json`，迁移 Node 安装位置后重新执行一次安装即可；通过 Marketplace 直接加载时依赖宿主 `PATH` 中的 `node` 与首次解析远端所需的 `git`。
 
 ## 接入其他 Agent 共享记忆
@@ -150,7 +152,7 @@ try {
 }
 ```
 
-把下面配置合入 Codex 的 `~/.codex/hooks.json` 或 Claude Code 的 `~/.claude/settings.json`（将路径替换为本机实际绝对路径，匹配 `startup` 可避免恢复或压缩会话时重复注入）：
+下面的 JSON 仅供 Codex CLI（`~/.codex/hooks.json`）和 Claude Code（`~/.claude/settings.json`）使用。Antigravity 会加载插件根目录的原生 `hooks.json`，`install.mjs` 已自动配置，无需手填这段 JSON。请将示例命令替换为本机的绝对路径，`startup` 匹配器可避免恢复或压缩会话时重复注入。
 
 ```json
 {

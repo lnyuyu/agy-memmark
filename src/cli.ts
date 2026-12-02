@@ -39,7 +39,8 @@ async function run() {
   if (
     cmd === "session-start" ||
     cmd === "pre-tool-use" ||
-    cmd === "post-tool-use"
+    cmd === "post-tool-use" ||
+    cmd === "stop"
   ) {
     positional(0, 0);
     return hook(cmd);

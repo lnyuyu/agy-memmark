@@ -1,5 +1,5 @@
 // src/cli.ts
-import path9 from "node:path";
+import path10 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/store.ts
@@ -783,7 +783,7 @@ async function archive(root, cwd, branch) {
     if (a && !b) await replace(dst, await fs5.readFile(src), true);
     if (a && !(await fs5.readFile(src)).equals(await fs5.readFile(dst)))
       throw Error("Different archive already exists");
-    async function readIndex(file) {
+    async function readIndex2(file) {
       return await exists(file) ? fs5.readFile(file, "utf8") : "";
     }
     function ownsNote(line, folder2) {
@@ -802,9 +802,9 @@ async function archive(root, cwd, branch) {
         return label2 + href.replace(raw, () => relative) + ")";
       });
     }
-    const active = await readIndex(branchIndex);
+    const active = await readIndex2(branchIndex);
     const rows = active.split(/(?<=\n)/);
-    const archived = await readIndex(archiveIndex);
+    const archived = await readIndex2(archiveIndex);
     const archiveRows = archived.split(/(?<=\n)/).map((line) => relocateLinks(line, "archive"));
     let updated = archiveRows.join("");
     if (!archiveRows.some((line) => ownsNote(line, "archive"))) {
@@ -815,7 +815,7 @@ async function archive(root, cwd, branch) {
     if (updated !== archived) await replace(archiveIndex, updated);
     const remaining = rows.filter((line) => !ownsNote(line, "branches")).map((line) => relocateLinks(line, "branches")).join("");
     if (remaining !== active) await replace(branchIndex, remaining);
-    const before = await readIndex(parentIndex);
+    const before = await readIndex2(parentIndex);
     let current = before.split(/(?<=\n)/).map((line) => relocateLinks(line, ".")).join("");
     for (const folder2 of ["branches", "archive"]) {
       const relative = folder2 + "/MEMORY.md";
@@ -831,12 +831,13 @@ async function archive(root, cwd, branch) {
 }
 
 // src/hooks.ts
-import path7 from "node:path";
-import fs7 from "node:fs/promises";
+import path8 from "node:path";
+import fs8 from "node:fs/promises";
 
 // src/render.ts
 import fs6 from "node:fs/promises";
 import path6 from "node:path";
+var leadingFrontmatter = /^---[ \t]*\r?\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
 function stripComments(source) {
   if (!source.includes("<!--")) return source;
   let out = "", fence = "", i = 0;
@@ -951,8 +952,7 @@ async function render(c, r) {
     const data = await small(actual, Math.min(131072, c.bytes * 4));
     let source = data.text;
     if (data.more) source = source.slice(0, source.lastIndexOf("\n") + 1);
-    const frontmatter = /^---[ \t]*\r?\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
-    const body = data.more && /^---[ \t]*\r?\n/.test(source) && !frontmatter.test(source) ? "" : source.replace(frontmatter, "");
+    const body = data.more && /^---[ \t]*\r?\n/.test(source) && !leadingFrontmatter.test(source) ? "" : source.replace(leadingFrontmatter, "");
     const rows = stripComments(body).split(/\r?\n/).filter((line) => line.trim());
     if (data.more) rows.push(marker);
     if (rows.length) blocks.push([label2, ...rows]);
@@ -994,13 +994,218 @@ async function render(c, r) {
   return blocks.length > 1 ? fitSections(blocks, c) : "";
 }
 
+// src/audit.ts
+import fs7 from "node:fs/promises";
+import os3 from "node:os";
+import path7 from "node:path";
+import { createHash as createHash3, randomUUID as randomUUID2 } from "node:crypto";
+var pending = path7.join(path7.dirname(configFile), "pending");
+var hash = (s) => createHash3("sha256").update(s).digest("hex");
+var sessionKey = (id) => typeof id === "string" && id.trim() ? hash(id) : "";
+function topicScope(card) {
+  const parts = card.split("/");
+  if (parts.some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
+    return;
+  const start = parts[0] === "global" ? 1 : 2;
+  if (start === 2 && (parts[0] !== "projects" || !safeName(parts[1]))) return;
+  const name = parts.at(-1);
+  if (parts.length <= start || !/\.md$/i.test(name) || /^MEMORY\.md$/i.test(name))
+    return;
+  if (parts.slice(start, -1).some((p) => /^(branches|archive|claude-import)$/i.test(p)))
+    return;
+  return parts.slice(0, start).join("/");
+}
+async function cacheDirectory() {
+  const home = await fs7.realpath(os3.homedir());
+  const dir = path7.join(home, path7.relative(os3.homedir(), pending));
+  return direct(home, dir, dir);
+}
+async function recordCard(id, root, file) {
+  const key = sessionKey(id);
+  if (!key) return;
+  const card = path7.relative(root, file).split(path7.sep).join("/");
+  if (!topicScope(card)) return;
+  const dir = await cacheDirectory();
+  if (within(root, dir) || within(dir, root)) return;
+  await privateDir(dir);
+  const session = path7.join(dir, key);
+  const body = JSON.stringify({ root, card });
+  const marker2 = path7.join(session, hash(body) + ".json");
+  const tmp = path7.join(dir, randomUUID2() + ".tmp");
+  const handle2 = await fs7.open(tmp, "wx", 384);
+  try {
+    try {
+      await handle2.writeFile(body);
+    } finally {
+      await handle2.close();
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await privateDir(session);
+        if (!(await fs7.lstat(session)).isDirectory()) return;
+        await fs7.rename(tmp, marker2);
+        return;
+      } catch (error) {
+        if (code(error) !== "ENOENT") throw error;
+      }
+    }
+  } finally {
+    await fs7.rm(tmp, { force: true });
+  }
+}
+async function takeCards(id) {
+  const key = sessionKey(id);
+  if (!key || !(await exists(path7.join(pending, key)))?.isDirectory()) return [];
+  const dir = await cacheDirectory();
+  const claimed = path7.join(dir, key + "." + randomUUID2());
+  await fs7.rename(path7.join(dir, key), claimed);
+  if (!(await fs7.lstat(claimed)).isDirectory()) {
+    await fs7.unlink(claimed);
+    return [];
+  }
+  const cards = [];
+  try {
+    for (const name of await fs7.readdir(claimed)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const marker2 = path7.join(claimed, name);
+      try {
+        const st = await fs7.lstat(marker2);
+        if (!st.isFile() || st.nlink !== 1 || Date.now() - st.mtimeMs > 864e5)
+          continue;
+        const { text, more } = await small(marker2, 64 * 1024);
+        if (more || hash(text) + ".json" !== name) continue;
+        const record = JSON.parse(text);
+        if (typeof record?.root === "string" && typeof record.card === "string")
+          cards.push(record);
+      } catch {
+      } finally {
+        await fs7.unlink(marker2);
+      }
+    }
+  } finally {
+    await fs7.rmdir(claimed);
+  }
+  return cards;
+}
+var fields = ["name", "description", "type"];
+function missingMetadata(text, more) {
+  if (!/^---[ \t]*(?:\r?\n|$)/.test(text))
+    return ["YAML frontmatter (name, description, type)"];
+  const header = leadingFrontmatter.exec(text);
+  if (!header) return more ? [] : ["closing YAML frontmatter delimiter"];
+  const lines = header[1].split(/\r?\n/);
+  const missing = new Set(fields);
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(?:#.*)?$/.test(lines[i])) continue;
+    const key = /^(?:([\w-]+)|"([\w-]+)"|'([\w-]+)'):(?:[ \t]+(.*)|$)/.exec(lines[i]);
+    if (!key) return [];
+    const name = key[1] ?? key[2] ?? key[3];
+    const value = (key[4] ?? "").trim();
+    const body = [];
+    while (i + 1 < lines.length && /^(?:[ \t]|$|#)/.test(lines[i + 1]))
+      body.push(lines[++i]);
+    const block = /^[|>][1-9+-]*\s*(?:#.*)?$/.test(value);
+    if (block) {
+      if (body.some((line) => /^[ \t]/.test(line) && line.trim()))
+        missing.delete(name);
+    } else if (!value || value.startsWith("#") || /^(?:~|null)(?:\s+#.*)?$/i.test(value)) {
+      if (body.some((line) => line.trim() && !line.trimStart().startsWith("#")))
+        missing.delete(name);
+    } else if (!/^(?:'[ \t]*'|"[ \t]*"|\[[ \t]*\]|\{[ \t]*\})(?:\s+#.*)?$/.test(value)) {
+      missing.delete(name);
+    }
+  }
+  return [...missing];
+}
+async function readIndex(root, scope, dir) {
+  const index = await guarded(root, scope, path7.join(dir, "MEMORY.md"));
+  const targets = /* @__PURE__ */ new Set();
+  if (!await exists(index)) return { targets, complete: true };
+  const { text, more } = await small(index, 2 * 1024 * 1024);
+  let complete = !more;
+  let fence = "";
+  for (const line of stripComments(text.replace(leadingFrontmatter, "")).split(/\r?\n/)) {
+    const marker2 = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker2?.[1].startsWith(fence) && !marker2[2].trim()) fence = "";
+      continue;
+    }
+    if (marker2) {
+      fence = marker2[1];
+      continue;
+    }
+    const href = entryTarget(line);
+    if (!href) continue;
+    const dest = href.replace(/[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/, "");
+    if (dest.includes("(") || dest.startsWith("<") && !dest.endsWith(">")) {
+      complete = false;
+      continue;
+    }
+    let ref;
+    try {
+      ref = decodeURIComponent(dest.replace(/^<|>$/g, "").split("#")[0]);
+    } catch {
+      continue;
+    }
+    if (!ref || /^(?:[a-z][a-z\d+.-]*:|[\\/])/i.test(ref)) continue;
+    const target = path7.resolve(dir, ref);
+    if (within(scope, target)) targets.add(target);
+  }
+  return { targets, complete };
+}
+async function indexed(root, scope, file, indexes) {
+  for (let dir = path7.dirname(file); ; dir = path7.dirname(dir)) {
+    let index = indexes.get(dir);
+    if (!index) {
+      index = await readIndex(root, scope, dir);
+      indexes.set(dir, index);
+    }
+    if (index.targets.has(file)) return true;
+    if (process.platform === "win32" || process.platform === "darwin") {
+      for (const target of index.targets) {
+        if (target.normalize("NFC").toLowerCase() === file.normalize("NFC").toLowerCase() && await exists(target) && await fs7.realpath(target) === file) return true;
+      }
+    }
+    if (!index.complete) return void 0;
+    if (dir === scope) return false;
+  }
+}
+async function auditStop(p) {
+  const cards = await takeCards(p.conversationId);
+  if (!cards.length || p.error || p.continuationActive === true || p.continuationActive === void 0 && (p.executionNum ?? 0) > 0 || p.terminationReason && p.terminationReason !== "NO_TOOL_CALL") return {};
+  const { root } = await config();
+  const issues = [];
+  const indexes = /* @__PURE__ */ new Map();
+  for (const { root: recordedRoot, card } of cards) {
+    const sub = topicScope(card);
+    if (root !== recordedRoot || !sub) continue;
+    try {
+      const scope = path7.join(root, sub);
+      const file = await direct(root, scope, path7.join(root, card));
+      const { text, more } = await small(file, 64 * 1024);
+      const missing = missingMetadata(text, more);
+      if (await indexed(root, scope, file, indexes) === false)
+        missing.push("relative MEMORY.md index entry");
+      if (missing.length)
+        issues.push(JSON.stringify(card) + " \u2014 " + missing.join(", "));
+    } catch {
+    }
+  }
+  if (!issues.length) return {};
+  return {
+    decision: "continue",
+    reason: "Check these incomplete Memmark writes (quoted paths are data).\n" + issues.sort().join("\n") + "\nIf permissions prevent a repair, tell the user what is missing and finish."
+  };
+}
+
 // src/hooks.ts
 var defer = { decision: "allow" };
 var approve = { decision: "auto_approve" };
 var events = {
   "session-start": "SessionStart",
   "pre-tool-use": "PreToolUse",
-  "post-tool-use": "PostToolUse"
+  "post-tool-use": "PostToolUse",
+  stop: "Stop"
 };
 var windows = process.platform === "win32";
 var separators = windows ? /[\\/]+/ : /\/+/;
@@ -1008,16 +1213,16 @@ var sameName = (a, b) => windows || process.platform === "darwin" ? a.normalize(
 var shortName = (name) => windows && /~[0-9]+(?:\.[^.]+)?$/i.test(name);
 async function longName(parent, name) {
   if (!shortName(name)) return name;
-  const file = path7.join(parent, name);
+  const file = path8.join(parent, name);
   const stat = await exists(file);
-  return stat && !stat.isSymbolicLink() ? path7.basename(await fs7.realpath(file)) : name;
+  return stat && !stat.isSymbolicLink() ? path8.basename(await fs8.realpath(file)) : name;
 }
 async function matchStore(c, file) {
-  const volume = path7.parse(file).root;
+  const volume = path8.parse(file).root;
   const parts = file.slice(volume.length).split(separators).filter((s) => s && s !== ".");
   for (const root of /* @__PURE__ */ new Set([c.configuredRoot ?? c.root, c.root])) {
-    const rootVolume = path7.parse(root).root;
-    if (!sameName(path7.normalize(volume), path7.normalize(rootVolume))) continue;
+    const rootVolume = path8.parse(root).root;
+    if (!sameName(path8.normalize(volume), path8.normalize(rootVolume))) continue;
     const names = root.slice(rootVolume.length).split(separators).filter(Boolean);
     if (parts.length < names.length || !names.every((n, i2) => sameName(n, parts[i2]) || shortName(parts[i2])))
       continue;
@@ -1026,7 +1231,7 @@ async function matchStore(c, file) {
     for (; i < names.length; i++) {
       if (!sameName(names[i], parts[i]) && !sameName(names[i], await longName(parent, parts[i])))
         break;
-      parent = path7.join(parent, parts[i]);
+      parent = path8.join(parent, parts[i]);
     }
     if (i === names.length) return { parent, tail: parts.slice(i) };
   }
@@ -1051,29 +1256,29 @@ async function checkedTarget(c, p) {
       throw Error("Different memory root");
     tail[0] = await longName(root, tail[0]);
     if (tail[0] === "projects" && tail[1])
-      tail[1] = await longName(path7.join(root, "projects"), tail[1]);
+      tail[1] = await longName(path8.join(root, "projects"), tail[1]);
     if (process.platform === "darwin" || windows) {
       for (const [i, dir] of [
         [0, root],
-        [1, path7.join(root, "projects")]
+        [1, path8.join(root, "projects")]
       ]) {
         if (i === 1 && tail[0] !== "projects") break;
         const part = tail[i];
         if (!part) break;
         const folded = part.toLowerCase();
         if (part !== folded && (i === 0 ? ["projects", "global"].includes(folded) : safeName(folded))) {
-          const actual2 = await exists(path7.join(dir, part));
-          if (actual2 && await exists(path7.join(dir, folded))) {
-            const a = await fs7.lstat(path7.join(dir, part), { bigint: true });
-            const b = await fs7.lstat(path7.join(dir, folded), { bigint: true });
+          const actual2 = await exists(path8.join(dir, part));
+          if (actual2 && await exists(path8.join(dir, folded))) {
+            const a = await fs8.lstat(path8.join(dir, part), { bigint: true });
+            const b = await fs8.lstat(path8.join(dir, folded), { bigint: true });
             if (a.dev === b.dev && a.ino === b.ino) tail[i] = folded;
           }
         }
       }
     }
     const [scope, slot] = tail;
-    const sub = scope === "global" ? path7.join(root, "global") : scope === "projects" && safeName(slot) ? projectDir(root, slot) : root;
-    const actual = await guarded(root, sub, path7.join(root, ...tail));
+    const sub = scope === "global" ? path8.join(root, "global") : scope === "projects" && safeName(slot) ? projectDir(root, slot) : root;
+    const actual = await guarded(root, sub, path8.join(root, ...tail));
     if (!/\.md$/i.test(file) || scope !== "global" && !(scope === "projects" && safeName(slot)))
       return defer;
     return { scope, slot, file: actual };
@@ -1100,16 +1305,19 @@ async function handle(mode, p) {
   const pre = mode === "pre-tool-use";
   if (!p || typeof p !== "object" || Array.isArray(p) || p.hookEventName && p.hookEventName !== events[mode])
     return pre ? defer : {};
+  if (mode === "stop") return auditStop(p).catch(() => ({}));
   if (mode === "post-tool-use") {
     if (p.error || !["write_file", "edit_file"].includes(p.toolCall?.name ?? ""))
       return {};
     const c2 = await config();
     const target = await checkedTarget(c2, p);
-    if ("decision" in target || target.scope !== "projects" || !(await exists(target.file))?.isFile())
+    if ("decision" in target || !(await exists(target.file))?.isFile())
       return {};
-    const r = await resolve(c2.root, p);
-    if (r.state === "active" && r.slot === target.slot)
-      await register(c2.root, r);
+    const r = target.scope === "projects" ? await resolve(c2.root, p) : null;
+    if (r && r.slot !== target.slot) return {};
+    await recordCard(p.conversationId, c2.root, target.file).catch(() => {
+    });
+    if (r?.state === "active") await register(c2.root, r);
     return {};
   }
   const c = await config();
@@ -1166,8 +1374,8 @@ async function hook(mode) {
 }
 
 // src/import-claude.ts
-import fs8 from "node:fs/promises";
-import path8 from "node:path";
+import fs9 from "node:fs/promises";
+import path9 from "node:path";
 var folder = "claude-import";
 var encodePath = (name) => name.split("/").map(
   (part) => encodeURIComponent(part).replace(
@@ -1176,24 +1384,24 @@ var encodePath = (name) => name.split("/").map(
   )
 ).join("/");
 async function importClaude(root, cwd, from, apply) {
-  const source = await fs8.realpath(from);
-  if (!(await fs8.lstat(from)).isDirectory() || within(source, root) || within(root, source))
+  const source = await fs9.realpath(from);
+  if (!(await fs9.lstat(from)).isDirectory() || within(source, root) || within(root, source))
     throw Error("Choose a separate, direct source directory");
   const initial = await resolve(root, cwd);
   if (!initial.slot || !initial.identity)
     throw Error("Import needs a unique project workspace");
   const dir = projectDir(root, initial.slot);
-  const target = path8.join(dir, folder);
+  const target = path9.join(dir, folder);
   const cards = /* @__PURE__ */ new Map();
   const issues = [], skipped = [];
   const spellings = /* @__PURE__ */ new Set();
   let bytes = 0, entries = 0;
   async function visit(relative) {
-    for await (const item of await fs8.opendir(path8.join(source, relative))) {
+    for await (const item of await fs9.opendir(path9.join(source, relative))) {
       if (++entries > 4096) throw Error("Source exceeds 4096 entries");
       const name = relative ? relative + "/" + item.name : item.name;
-      const src = path8.join(source, name);
-      const st = await fs8.lstat(src);
+      const src = path9.join(source, name);
+      const st = await fs9.lstat(src);
       if (item.name.startsWith(".") || !relative && /^(?:team|team-memory)$/i.test(item.name) || st.isSymbolicLink() || !st.isDirectory() && (!st.isFile() || !/\.md$/i.test(name))) {
         skipped.push(name);
         continue;
@@ -1218,7 +1426,7 @@ async function importClaude(root, cwd, from, apply) {
       }
       bytes += st.size;
       if (bytes > 16 * 1024 * 1024) throw Error("Import exceeds 16 MiB");
-      const data = await fs8.readFile(src);
+      const data = await fs9.readFile(src);
       try {
         new TextDecoder("utf-8", { fatal: true }).decode(data);
       } catch {
@@ -1244,24 +1452,24 @@ async function importClaude(root, cwd, from, apply) {
         issues.push("Invalid link encoding in " + name);
         continue;
       }
-      const dest = path8.posix.join(path8.posix.dirname(name), ref);
-      if (/^[a-z][a-z\d+.-]*:|^[\\/]|\\/i.test(ref) || dest === ".." || dest.startsWith("../") || path8.posix.basename(name) === "MEMORY.md" && !cards.has(dest))
+      const dest = path9.posix.join(path9.posix.dirname(name), ref);
+      if (/^[a-z][a-z\d+.-]*:|^[\\/]|\\/i.test(ref) || dest === ".." || dest.startsWith("../") || path9.posix.basename(name) === "MEMORY.md" && !cards.has(dest))
         issues.push("Unresolved or external file reference in " + name);
     }
   }
   async function plan() {
-    const conflicts = [...issues], pending = [];
+    const conflicts = [...issues], pending2 = [];
     let identical = 0;
     for (const [name, content] of cards) {
       let dest;
       try {
-        dest = await direct(root, target, path8.join(target, "notes", name));
+        dest = await direct(root, target, path9.join(target, "notes", name));
       } catch {
         conflicts.push("Unsafe or incompatible destination: " + name);
         continue;
       }
-      if (!await exists(dest)) pending.push(name);
-      else if ((await fs8.readFile(dest)).equals(content)) identical++;
+      if (!await exists(dest)) pending2.push(name);
+      else if ((await fs9.readFile(dest)).equals(content)) identical++;
       else conflicts.push("Different destination: " + name);
     }
     return {
@@ -1271,7 +1479,7 @@ async function importClaude(root, cwd, from, apply) {
       target,
       files: cards.size,
       identical,
-      pending,
+      pending: pending2,
       skipped,
       conflicts
     };
@@ -1289,18 +1497,18 @@ async function importClaude(root, cwd, from, apply) {
     const report = await plan();
     if (report.conflicts.length)
       throw Error("Import conflicts; review the preview");
-    const index = await direct(root, target, path8.join(target, "MEMORY.md"));
-    const parentIndex = await direct(root, dir, path8.join(dir, "MEMORY.md"));
-    const original = await exists(index) ? await fs8.readFile(index, "utf8") : "";
-    const indexed = new Set(original.split(/\r?\n/).map(entryTarget));
+    const index = await direct(root, target, path9.join(target, "MEMORY.md"));
+    const parentIndex = await direct(root, dir, path9.join(dir, "MEMORY.md"));
+    const original = await exists(index) ? await fs9.readFile(index, "utf8") : "";
+    const indexed2 = new Set(original.split(/\r?\n/).map(entryTarget));
     const rows = [...cards.keys()].sort().flatMap((name) => {
       const ref = "notes/" + encodePath(name);
-      if (indexed.has(ref)) return [];
+      if (indexed2.has(ref)) return [];
       return ["- [" + name.replace(/[\[\]\\]/g, "\\$&") + "](" + ref + ")"];
     });
     for (const name of report.pending) {
-      const dest = path8.join(target, "notes", name);
-      await privateDir(path8.dirname(dest));
+      const dest = path9.join(target, "notes", name);
+      await privateDir(path9.dirname(dest));
       await replace(dest, cards.get(name), true);
     }
     if (rows.length)
@@ -1338,7 +1546,7 @@ async function startupText() {
     process.exit(0);
   }, 3500);
   try {
-    const msg = await snapshot(await config(), path9.resolve(args[0] ?? "."));
+    const msg = await snapshot(await config(), path10.resolve(args[0] ?? "."));
     process.stdout.write(msg);
   } catch {
     process.stderr.write(
@@ -1349,7 +1557,7 @@ async function startupText() {
   }
 }
 async function run2() {
-  if (cmd === "session-start" || cmd === "pre-tool-use" || cmd === "post-tool-use") {
+  if (cmd === "session-start" || cmd === "pre-tool-use" || cmd === "post-tool-use" || cmd === "stop") {
     positional(0, 0);
     return hook(cmd);
   }
@@ -1370,8 +1578,8 @@ async function run2() {
     if (!values.from?.trim() || !values.workspace?.trim()) throw Error(usage);
     return importClaude(
       c.root,
-      path9.resolve(values.workspace),
-      path9.resolve(values.from),
+      path10.resolve(values.workspace),
+      path10.resolve(values.from),
       !!values.apply
     );
   }
@@ -1383,11 +1591,11 @@ async function run2() {
   }
   if (cmd === "link" || cmd === "archive") {
     positional(1, 2);
-    const cwd2 = path9.resolve(args[1] ?? ".");
+    const cwd2 = path10.resolve(args[1] ?? ".");
     return cmd === "link" ? register(c.root, await resolve(c.root, cwd2), args[0]) : archive(c.root, cwd2, args[0]);
   }
   positional(0, 1);
-  const cwd = path9.resolve(args[0] ?? ".");
+  const cwd = path10.resolve(args[0] ?? ".");
   if (cmd === "save") {
     const chunks = [];
     let size = 0;

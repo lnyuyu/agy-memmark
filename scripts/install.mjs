@@ -143,6 +143,7 @@ async function install() {
           const spec = hooks[name];
           for (const handler of [
             ...spec.SessionStart,
+            ...spec.Stop,
             ...[...spec.PreToolUse, ...spec.PostToolUse].flatMap(
               (entry) => entry.hooks,
             ),

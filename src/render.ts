@@ -4,6 +4,9 @@ import { branchFile } from "./identity.js";
 import { type Config, guarded, exists, projectDir, small } from "./store.js";
 import type { Resolution } from "./registry.js";
 
+export const leadingFrontmatter =
+  /^---[ \t]*\r?\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
+
 export function stripComments(source: string) {
   if (!source.includes("<!--")) return source;
   let out = "",
@@ -152,12 +155,10 @@ export async function render(c: Config, r: Resolution) {
     if (data.more) source = source.slice(0, source.lastIndexOf("\n") + 1);
     // Match only a closed block starting on the first line. For a bounded
     // read ending inside metadata, defer the file rather than injecting it.
-    const frontmatter =
-      /^---[ \t]*\r?\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
     const body =
-      data.more && /^---[ \t]*\r?\n/.test(source) && !frontmatter.test(source)
+      data.more && /^---[ \t]*\r?\n/.test(source) && !leadingFrontmatter.test(source)
         ? ""
-        : source.replace(frontmatter, "");
+        : source.replace(leadingFrontmatter, "");
     const rows = stripComments(body)
       .split(/\r?\n/)
       .filter((line) => line.trim());

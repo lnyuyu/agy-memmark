@@ -106,6 +106,174 @@ async function fixture(t) {
     );
   return { base, rawBase, work, root, home, run, git, res, session, gate, env };
 }
+
+function auditHooks(f, conversationId) {
+  const common = { conversationId, cwd: f.work, workspacePaths: [f.work] };
+  return {
+    post: (file, extra = {}) => f.run(["post-tool-use"], {
+      ...common, hookEventName: "PostToolUse",
+      toolCall: { name: "edit_file", args: { Path: file } }, ...extra,
+    }),
+    stop: (extra = {}, options) => f.run(["stop"], {
+      ...common, hookEventName: "Stop", terminationReason: "NO_TOOL_CALL", ...extra,
+    }, options),
+  };
+}
+
+test("Stop stays silent without a successful native topic write", async (t) => {
+  const f = await fixture(t);
+  const h = auditHooks(f, "unrelated");
+  const { projectIndex } = await f.run(["status"]);
+  const project = path.dirname(projectIndex);
+  const cache = path.join(f.home, ".gemini/cache/agy-memmark/pending");
+  const card = path.join(project, "topic.md");
+  await data(card, "Unindexed historical card");
+  await h.post(card, { error: "Permission denied" });
+  await h.post(card, { toolCall: { name: "read_file", args: { Path: card } } });
+  await h.post(card, { conversationId: "" });
+  for (const file of [projectIndex, path.join(project, "child/MEMORY.md"),
+    ...["branches", "archive", "claude-import"].map(dir => path.join(project, dir, "a.md")),
+    path.join(f.root, "projects/other/a.md"), path.join(f.work, "a.md")]) {
+    await data(file, "untouched by audit");
+    await h.post(file);
+  }
+  const probe = path.join(f.base, "idle-stop.cjs");
+  await data(probe, [
+    "const fs = require('node:fs/promises'), path = require('node:path');",
+    "const lstat = fs.lstat;",
+    "fs.lstat = (file, ...args) => {",
+    "  if (path.basename(file) === 'config.json' || file === process.env.AGY_MEMMARK_ROOT) process.exit(91);",
+    "  return lstat(file, ...args);",
+    "};",
+  ].join("\n"));
+  assert.deepEqual(await h.stop({}, { env: {
+    AGY_MEMMARK_ROOT: path.join(f.base, "offline"),
+    NODE_OPTIONS: '--require "' + probe.replaceAll("\\", "/") + '"',
+  } }), {});
+  assert.equal(await fs.stat(cache).catch(() => null), null);
+});
+
+test("Stop consumes concurrent global and project writes once, including writes during continuation", async (t) => {
+  const f = await fixture(t);
+  const h = auditHooks(f, "topic/one");
+  const other = auditHooks(f, "topic/two");
+  const { projectIndex } = await f.run(["status"]);
+  const a = path.join(path.dirname(projectIndex), "a.md");
+  const b = path.join(f.root, "global/b.md");
+  await data(a, "---\nname: a\ntype: project\n---\nPRIVATE BODY");
+  await data(b, "PRIVATE BODY");
+  await fs.mkdir(path.join(f.root, ".registry.lock"));
+  await Promise.all([h.post(a), h.post(b), h.post(a)]);
+  await h.post(b, { error: "denied" });
+  await data(projectIndex, "- [Other](other.md) — See [A](a.md).\n~~~md\n- [Example](a.md)\n~~~\n<!-- - [Old](a.md) -->\n");
+  await h.post(projectIndex);
+  assert.deepEqual(await other.stop(), {});
+  const results = await Promise.all([h.stop(), h.stop()]);
+  const reminders = results.filter(x => x.decision === "continue");
+  assert.equal(reminders.length, 1);
+  assert.equal(results.filter(x => Object.keys(x).length === 0).length, 1);
+  const reason = reminders[0].reason;
+  assert.match(reason, /a\.md/);
+  assert.match(reason, /b\.md/);
+  assert.match(reason, /description/);
+  assert.match(reason, /MEMORY\.md/);
+  assert.match(reason.split("\n").find(line => line.includes("a.md")), /MEMORY\.md/);
+  assert.match(reason, /permission/i);
+  assert.doesNotMatch(reason, /PRIVATE BODY/);
+  assert.deepEqual(await h.stop(), {});
+  const pending = path.join(f.home, ".gemini/cache/agy-memmark/pending");
+  assert.deepEqual(await fs.readdir(pending), []);
+  for (const payload of [
+    { continuationActive: true }, { executionNum: 1 },
+    { terminationReason: "USER_CANCELED" }, { terminationReason: "MAX_TOKEN_BUDGET_EXCEEDED" },
+    { error: "stopped" },
+  ]) {
+    await h.post(b);
+    assert.deepEqual(await h.stop(payload), {});
+    assert.deepEqual(await fs.readdir(pending), []);
+    assert.deepEqual(await h.stop(), {});
+  }
+});
+
+test("Stop discards stale, unreadable or redirected targets without auditing another store", async (t) => {
+  const f = await fixture(t);
+  const h = auditHooks(f, "moved");
+  const dir = path.join(f.root, "global/topics");
+  const card = path.join(dir, "a.md");
+  await data(card, "needs an index");
+  await h.post(card);
+  const pending = path.join(f.home, ".gemini/cache/agy-memmark/pending");
+  const [batch] = await fs.readdir(pending);
+  const [marker] = await fs.readdir(path.join(pending, batch));
+  const old = new Date(Date.now() - 2 * 86_400_000);
+  await fs.utimes(path.join(pending, batch, marker), old, old);
+  assert.deepEqual(await h.stop(), {});
+  assert.deepEqual(await fs.readdir(pending), []);
+  await h.post(card);
+  const otherRoot = path.join(f.base, "other-store");
+  await data(path.join(otherRoot, "global/topics/a.md"), "another store");
+  assert.deepEqual(await h.stop({}, { env: { AGY_MEMMARK_ROOT: otherRoot } }), {});
+  assert.deepEqual(await h.stop(), {});
+  await h.post(card);
+  await fs.rename(dir, path.join(f.root, "global/old-topics"));
+  await data(path.join(f.work, "a.md"), "outside store");
+  await fs.symlink(f.work, dir, "junction");
+  assert.deepEqual(await h.stop(), {});
+  assert.deepEqual(await h.stop(), {});
+});
+
+test("Stop cache stays outside the store even with overlapping or redirected cache paths", async (t) => {
+  const f = await fixture(t);
+  const relativeCache = ".gemini/cache/agy-memmark";
+  const cache = path.join(f.home, relativeCache);
+  const broadCard = path.join(f.home, "global/a.md");
+  await data(broadCard, "note");
+  await f.run(["post-tool-use"], {
+    conversationId: "broad-root", cwd: f.work,
+    toolCall: { name: "write_file", args: { Path: broadCard } },
+  }, { env: { AGY_MEMMARK_ROOT: f.home } });
+  assert.equal(await fs.stat(path.join(cache, "pending")).catch(() => null), null);
+  await fs.mkdir(path.dirname(cache), { recursive: true });
+  await fs.symlink(f.root, cache, "junction");
+  const card = path.join(f.root, "global/a.md");
+  await data(card, "note");
+  await auditHooks(f, "redirect").post(card);
+  assert.equal(await fs.stat(path.join(f.root, "pending")).catch(() => null), null);
+});
+
+test("Stop checks final frontmatter and relative primary links only within the card scope", async (t) => {
+  const f = await fixture(t);
+  const h = auditHooks(f, "index");
+  const { projectIndex } = await f.run(["status"]);
+  const card = path.join(path.dirname(projectIndex), "decisions", "old card.md");
+  const index = path.join(path.dirname(card), "MEMORY.md");
+  const good = "\uFEFF---\r\nname: 'Old card'\r\ndescription: >-\r\n  First line\r\n  second line\r\ntype: project\r\n...\r\nBody";
+  await data(card, good);
+  await h.post(card);
+  await data(projectIndex, "- [Card](decisions/old%20card.md#details)\n");
+  await h.post(projectIndex);
+  assert.deepEqual(await h.stop(), {});
+  await data(projectIndex, "- [Decisions](decisions/MEMORY.md)\n");
+  await data(index, '- [Card](<old card.md> "existing index title")\n');
+  await h.post(card);
+  assert.deepEqual(await h.stop(), {});
+  await data(card, "---\nname: ' '\ndescription: |\n\ntype: project\n---\nBody");
+  await h.post(card);
+  const partial = await h.stop({ terminationReason: "" });
+  assert.equal(partial.decision, "continue");
+  assert.match(partial.reason, /name/);
+  assert.match(partial.reason, /description/);
+  await data(card, "---\nname: card\n");
+  await h.post(card);
+  assert.match((await h.stop()).reason, /frontmatter/i);
+  await data(card, "---\ndefaults: &defaults\n  name: Card\n  type: project\n  description: From defaults\n<<: *defaults\n---\nBody");
+  await h.post(card);
+  assert.deepEqual(await h.stop(), {});
+  await h.post(card);
+  await fs.unlink(card);
+  assert.deepEqual(await h.stop(), {});
+});
+
 for (const first of ["MEMORY.md", "nested/card.md"])
   test(
     "unregistered " + first + " survives git init and new worktree",

@@ -30,6 +30,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/cli.mjs stop",
+        "timeout": 5
+      }
     ]
   }
 }
