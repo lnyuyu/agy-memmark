@@ -15,23 +15,26 @@ import { register, resolve } from "./registry.js";
 import { GitUnavailableError, type WorkspaceInput } from "./identity.js";
 import { render } from "./render.js";
 import { auditStop, recordCard, type StopPayload } from "./audit.js";
+import { recoverCompact, type PreInvocationPayload } from "./compact.js";
 
 const defer = { decision: "allow" };
 const approve = { decision: "auto_approve" };
 const events = {
   "session-start": "SessionStart",
+  "pre-invocation": "PreInvocation",
   "pre-tool-use": "PreToolUse",
   "post-tool-use": "PostToolUse",
   stop: "Stop",
 } as const;
 type HookMode = keyof typeof events;
-type Payload = StopPayload & {
-  hookEventName?: string;
-  cwd?: string;
-  workspacePaths?: string[];
-  workspace_paths?: string[];
-  toolCall?: { name?: string; args?: Record<string, unknown> };
-};
+type Payload = StopPayload &
+  PreInvocationPayload & {
+    hookEventName?: string;
+    cwd?: string;
+    workspacePaths?: string[];
+    workspace_paths?: string[];
+    toolCall?: { name?: string; args?: Record<string, unknown> };
+  };
 const windows = process.platform === "win32";
 const separators = windows ? /[\\/]+/ : /\/+/;
 const sameName = (a: string, b: string) =>
@@ -186,6 +189,12 @@ export async function handle(mode: HookMode, p: Payload) {
   )
     return pre ? defer : {};
   if (mode === "stop") return auditStop(p).catch(() => ({}));
+  if (mode === "pre-invocation") {
+    return recoverCompact(p, async () => {
+      const c = await config();
+      return { msg: await snapshot(c, p), root: c.root };
+    }).catch(() => ({}));
+  }
   if (mode === "post-tool-use") {
     if (
       p.error ||

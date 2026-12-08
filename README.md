@@ -94,7 +94,7 @@ In a writable session, an agent updates or creates a card and its `MEMORY.md` li
 
 At session start Memmark reads the global index, the resolved project index, and the current branch note (other branch filenames may appear in the header; individual cards are read on demand). Notes and local paths in a snapshot enter the host model's context—share a store only among trusted hosts and workspaces with matching access rights, and treat note text strictly as historical data.
 
-The startup snapshot stays fixed for the conversation: closed leading YAML frontmatter and non-code HTML comments are stripped, and output is capped by UTF-8 bytes and line count to keep your prompt prefix stable. Saves made mid-session appear in the next session's snapshot or when read directly.
+The startup snapshot stays fixed for the conversation: closed leading YAML frontmatter and non-code HTML comments are stripped, and output is capped by UTF-8 bytes and line count to keep your prompt prefix stable. Saves made mid-session appear in the next session's snapshot, after a compaction recovery, or when read directly.
 
 ### Custom Store Path & Environment Variables
 
@@ -114,6 +114,10 @@ Use a platform-native absolute path. `AGY_MEMMARK_ROOT` and `AGY_MEMMARK_AUTO_AP
 ### Permission Gate Notes
 
 After a successful native `write_file` or `edit_file` in the current project's Markdown slot, `PostToolUse` records the workspace and available Git identity in `registry.json`. A busy lock defers binding until another successful project write. Reads and session startup leave the registry untouched.
+
+After `/compact`, `PreInvocation` checks the host transcript on the first step of each turn (`invocationNum === 0`). It restores a fresh snapshot after a completed `CHECKPOINT` unless a completed model reply or a Memmark snapshot already follows it. The hook scans up to the last 32 MiB of new data. It stays silent if the log is unavailable or no complete checkpoint is visible.
+
+Memmark checks that `~/.gemini/cache/agy-memmark/compact/` is separate from the effective store before reading cached offsets and fingerprints. This can require reading `config.json` and checking directory metadata on ordinary turns. Each session has its own lock. If the cache is unavailable or unsafe, recovery relies on the transcript alone. A retry before the host records the injection or reply can then repeat the snapshot.
 
 When a native editor writes a topic card, Memmark queues its path in the conversation's plugin cache under `~/.gemini/cache/agy-memmark/pending/`. Indexes, branch notes, archives and Claude imports are excluded. On a normal stop it consumes the batch and checks the card's frontmatter and relative index entry. An incomplete save can prompt one repair attempt. A continuation, cancellation or error consumes the batch quietly. Records over a day old are discarded on consumption. With no pending cards the hook skips the store and adds no message. The shared `save` CLI maintains its own indexes.
 

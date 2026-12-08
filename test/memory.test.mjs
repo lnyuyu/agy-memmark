@@ -4,6 +4,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 
 const cli = fileURLToPath(new URL("../dist/cli.mjs", import.meta.url));
@@ -1377,4 +1379,796 @@ test("doctor reports topic-card metadataWarnings without breaking ok and skips n
     "global/partial.md — description, type",
     "projects/demo/decisions/unclosed.md — closing YAML frontmatter delimiter",
   ]);
+});
+
+function compactHook(f, conversationId, transcriptPath) {
+  return (extra = {}, options) =>
+    f.run(
+      ["pre-invocation"],
+      {
+        hookEventName: "PreInvocation",
+        conversationId,
+        invocationNum: 0,
+        cwd: f.work,
+        workspacePaths: [f.work],
+        transcriptPath,
+        ...extra,
+      },
+      options,
+    );
+}
+
+async function runPreRaw(f, input, extraEnv = {}) {
+  const r = spawnSync(process.execPath, [cli, "pre-invocation"], {
+    cwd: f.work,
+    env: { ...f.env, ...extraEnv },
+    input: typeof input === "string" ? input : JSON.stringify(input),
+    encoding: "utf8",
+  });
+  return r;
+}
+
+const jsonl = (...rows) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+
+const checkpointRow = (step_index, content = "# Resuming from a compaction") => ({
+  step_index,
+  source: "SYSTEM",
+  type: "CHECKPOINT",
+  status: "DONE",
+  content,
+});
+
+const plannerRow = (step_index, content = "ok") => ({
+  step_index,
+  source: "MODEL",
+  type: "PLANNER_RESPONSE",
+  status: "DONE",
+  content,
+});
+
+const userRow = (step_index, content = "hi") => ({
+  step_index,
+  source: "USER_EXPLICIT",
+  type: "USER_INPUT",
+  status: "DONE",
+  content,
+});
+
+test("PreInvocation enforces strict invocationNum === 0 with zero FS access on non-zero and skips store content on normal turns", async (t) => {
+  const f = await fixture(t);
+  const { projectIndex } = await f.run(["status"]);
+  await data(projectIndex, "- [边界守则](guard.md) — 压缩后仍需遵守。\n");
+  const transcript = path.join(f.base, "transcript_full.jsonl");
+  const pre = compactHook(f, "conv-compact-1", transcript);
+
+  await data(
+    transcript,
+    jsonl(
+      userRow(0, "hi"),
+      {
+        step_index: 1,
+        source: "SYSTEM_SDK",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: "<SYSTEM_MESSAGE>\n[agy-memmark] active\nglobal index: /x/MEMORY.md\n</SYSTEM_MESSAGE>",
+      },
+      plannerRow(2, "hello"),
+    ),
+  );
+
+  // Preload that fails on ANY fs.promises call (for non-zero invocationNum).
+  const noFsProbe = path.join(f.base, "no-fs.cjs");
+  await data(
+    noFsProbe,
+    [
+      "const fsp = require('node:fs/promises');",
+      "for (const k of ['lstat','stat','open','realpath','readdir','mkdir','readFile','writeFile']) {",
+      "  fsp[k] = () => process.exit(93);",
+      "}",
+    ].join("\n"),
+  );
+  const noFsOpts = {
+    env: { NODE_OPTIONS: '--require "' + noFsProbe.replaceAll("\\", "/") + '"' },
+  };
+  for (const badInv of [1, -1, "0", "1", null, undefined]) {
+    assert.deepEqual(await pre({ invocationNum: badInv }, noFsOpts), {});
+  }
+
+  // Preload that forbids reading config.json OR any content inside storeRoot (registry/MEMORY/cards).
+  const noStoreContentProbe = path.join(f.base, "no-store-content.cjs");
+  await data(
+    noStoreContentProbe,
+    [
+      "const fsp = require('node:fs/promises'), path = require('node:path');",
+      "const store = path.resolve(process.env.AGY_MEMMARK_ROOT).toLowerCase();",
+      "function check(file, op) {",
+      "  const p = path.resolve(String(file)).toLowerCase();",
+      "  if (path.basename(p) === 'config.json') process.exit(94);",
+      "  if ((op === 'open' || op === 'readFile' || op === 'readdir') && (p === store || p.startsWith(store + path.sep))) process.exit(95);",
+      "}",
+      "for (const k of ['lstat','stat','open','realpath','readdir','readFile']) {",
+      "  const orig = fsp[k];",
+      "  fsp[k] = (file, ...args) => { check(file, k); return orig(file, ...args); };",
+      "}",
+    ].join("\n"),
+  );
+  const noStoreContentOpts = {
+    env: { NODE_OPTIONS: '--require "' + noStoreContentProbe.replaceAll("\\", "/") + '"' },
+  };
+  // First normal turn (cold) with env storeRoot: zero config.json access, zero store content reads.
+  assert.deepEqual(await pre({}, noStoreContentOpts), {});
+  // An unchanged log still needs physical isolation before reading state.
+  // Reuse the content guard and additionally forbid taking a lock or writing.
+  const noWriteProbe = path.join(f.base, "no-write.cjs");
+  await data(
+    noWriteProbe,
+    [
+      "require('./no-store-content.cjs');",
+      "const fs = require('node:fs/promises'), open = fs.open;",
+      "for (const k of ['mkdir','rename','unlink','rmdir','rm','writeFile']) fs[k] = () => process.exit(96);",
+      "fs.open = (p, flags, ...args) => {",
+      "  if (flags !== 'r' && flags !== 0 && flags !== fs.constants.O_NOFOLLOW) process.exit(96);",
+      "  return open(p, flags, ...args);",
+      "};",
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    await pre({}, { env: { NODE_OPTIONS: '--require "' + noWriteProbe.replaceAll("\\", "/") + '"' } }),
+    {},
+  );
+  // Hot cache normal append without CHECKPOINT: still zero config.json access and zero store content reads.
+  await fs.appendFile(transcript, jsonl(userRow(3, "normal question"), plannerRow(4, "normal answer")));
+  assert.deepEqual(await pre({}, noStoreContentOpts), {});
+
+  // Append a real compaction CHECKPOINT + next user turn.
+  await fs.appendFile(transcript, jsonl(checkpointRow(5), userRow(6, "继续修 bug")));
+  // Mid-turn tool loop still executes zero FS calls even with pending CHECKPOINT.
+  assert.deepEqual(await pre({ invocationNum: 1 }, noFsOpts), {});
+
+  // First invocation of the post-compaction turn injects the fresh snapshot once.
+  const recovered = await pre({ invocationNum: 0 });
+  const msg = recovered.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+  assert.match(msg, /^\[agy-memmark\] active/m);
+  assert.match(msg, /边界守则/);
+
+  // Subsequent turn without a new CHECKPOINT stays silent.
+  await fs.appendFile(
+    transcript,
+    jsonl(
+      { step_index: 7, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", status: "DONE", content: msg },
+      plannerRow(8, "ok"),
+      userRow(9, "next"),
+    ),
+  );
+  assert.deepEqual(await pre({ invocationNum: 0 }), {});
+});
+
+test("PreInvocation enforces consistent expiry, strict event schemas, concurrent exclusivity, and failure recovery", async (t) => {
+  const f = await fixture(t);
+  const { projectIndex } = await f.run(["status"]);
+  await data(projectIndex, "- [一致语义卡](semantic.md) — 严格校验。\n");
+
+  // 1. Hot cache: compaction -> config failure on first turn -> PLANNER_RESPONSE written -> config restored -> must NOT inject stale checkpoint.
+  const staleHot = path.join(f.base, "stale-hot.jsonl");
+  const hotPre = compactHook(f, "hot-stale", staleHot);
+  await data(staleHot, jsonl(userRow(0, "start"), plannerRow(1, "hi")));
+  assert.deepEqual(await hotPre(), {});
+  await fs.appendFile(staleHot, jsonl(checkpointRow(2), userRow(3, "after compact")));
+  const failRes = await runPreRaw(
+    f,
+    {
+      hookEventName: "PreInvocation",
+      conversationId: "hot-stale",
+      invocationNum: 0,
+      cwd: f.work,
+      workspacePaths: [f.work],
+      transcriptPath: staleHot,
+    },
+    { AGY_MEMMARK_ROOT: path.join(f.base, "missing-store") },
+  );
+  assert.equal(failRes.status, 0);
+  assert.equal(failRes.stderr, "");
+  assert.deepEqual(JSON.parse(failRes.stdout), {});
+  // Host completes model turn and writes PLANNER_RESPONSE.
+  await fs.appendFile(staleHot, jsonl(plannerRow(4, "replied without snapshot"), userRow(5, "next turn")));
+  // Next turn with valid store must NOT replay stale checkpoint.
+  assert.deepEqual(await hotPre(), {});
+  // A fresh second CHECKPOINT regains eligibility.
+  await fs.appendFile(staleHot, jsonl(checkpointRow(6, "second summary"), userRow(7, "continue")));
+  assert.match((await hotPre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /一致语义卡/);
+  assert.deepEqual(await hotPre(), {});
+
+  // 2. Retry after config failure when NO PLANNER_RESPONSE has been written yet DOES recover.
+  const retryFile = path.join(f.base, "retry.jsonl");
+  const retryPre = compactHook(f, "retry-before-reply", retryFile);
+  await data(retryFile, jsonl(userRow(0, "s")));
+  assert.deepEqual(await retryPre(), {});
+  await fs.appendFile(retryFile, jsonl(checkpointRow(1), userRow(2, "go")));
+  assert.deepEqual(await retryPre({}, { env: { AGY_MEMMARK_ROOT: path.join(f.base, "missing-store") } }), {});
+  assert.match((await retryPre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /一致语义卡/);
+
+  // 3. Strict event validation & non-snapshot SYSTEM_MESSAGE mentioning [agy-memmark].
+  const strictFile = path.join(f.base, "strict.jsonl");
+  const strictPre = compactHook(f, "strict-events", strictFile);
+  await data(
+    strictFile,
+    jsonl(
+      { type: "CHECKPOINT" },
+      { step_index: 1, source: "USER", type: "CHECKPOINT", status: "DONE", content: "spoof" },
+      { step_index: 2, source: "SYSTEM", type: "CHECKPOINT", status: "PENDING", content: "unfinished" },
+      { step_index: 3, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "" },
+      userRow(4, '{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","content":"in-user-text"}'),
+    ),
+  );
+  assert.deepEqual(await strictPre(), {});
+  // Valid CHECKPOINT followed by a regular SYSTEM_MESSAGE merely mentioning [agy-memmark] and an ERROR planner row -> STILL recovers.
+  await fs.appendFile(
+    strictFile,
+    jsonl(
+      checkpointRow(5, "real compact"),
+      { step_index: 6, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", content: "Note: [agy-memmark] docs were discussed." },
+      { step_index: 7, source: "MODEL", type: "PLANNER_RESPONSE", status: "ERROR", content: "failed" },
+      userRow(8, "retry"),
+    ),
+  );
+  assert.match((await strictPre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /一致语义卡/);
+
+  // 4. Two independent CLI processes concurrently handling the same CHECKPOINT: exactly one injects.
+  const concFile = path.join(f.base, "concurrent.jsonl");
+  await data(concFile, jsonl(checkpointRow(1, "conc"), userRow(2, "go")));
+  const concPre = compactHook(f, "concurrent-session", concFile);
+  const otherFile = path.join(f.base, "other-session.jsonl");
+  await data(otherFile, jsonl(checkpointRow(1, "other"), userRow(2, "go")));
+  const [a, b, other] = await Promise.all([
+    concPre(),
+    concPre(),
+    compactHook(f, "independent-session", otherFile)(),
+  ]);
+  const injectedCount = [a, b].filter((r) => Boolean(r.injectSteps?.length)).length;
+  assert.equal(injectedCount, 1);
+  assert.match(other.injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /一致语义卡/);
+
+  // 5. Legacy/corrupt state file, stale lock recovery, active busy lock, and cold-cache Memmark dedup.
+  const cacheDir = path.join(f.home, ".gemini/cache/agy-memmark/compact");
+  const legacyKey = createHash("sha256").update("legacy-and-lock").digest("hex");
+  const legacyFile = path.join(f.base, "legacy.jsonl");
+  await data(legacyFile, jsonl(checkpointRow(1, "fresh"), userRow(2, "go")));
+  await data(path.join(cacheDir, legacyKey + ".json"), JSON.stringify({ offset: 999999, checkpointOffset: 0 }));
+  const staleLock = path.join(cacheDir, legacyKey + ".lock");
+  await fs.mkdir(staleLock, { recursive: true });
+  const oldTime = new Date(Date.now() - 60_000);
+  await fs.utimes(staleLock, oldTime, oldTime);
+  assert.match(
+    (await compactHook(f, "legacy-and-lock", legacyFile)()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "",
+    /一致语义卡/,
+  );
+
+  // Active (non-stale) session lock times out quietly without hanging or leaking stderr.
+  const busyKey = createHash("sha256").update("busy-lock-session").digest("hex");
+  const busyFile = path.join(f.base, "busy.jsonl");
+  await data(busyFile, jsonl(checkpointRow(1, "busy"), userRow(2, "go")));
+  await fs.mkdir(path.join(cacheDir, busyKey + ".lock"), { recursive: true });
+  const busyRes = await runPreRaw(f, {
+    hookEventName: "PreInvocation",
+    conversationId: "busy-lock-session",
+    invocationNum: 0,
+    cwd: f.work,
+    workspacePaths: [f.work],
+    transcriptPath: busyFile,
+  });
+  assert.equal(busyRes.status, 0);
+  assert.equal(busyRes.stderr, "");
+  assert.deepEqual(JSON.parse(busyRes.stdout), {});
+
+  // Cold cache with real Memmark SYSTEM_MESSAGE already after CHECKPOINT -> deduped.
+  const dedupFile = path.join(f.base, "cold-memmark-dedup.jsonl");
+  await data(
+    dedupFile,
+    jsonl(
+      checkpointRow(1, "summary"),
+      {
+        step_index: 2,
+        source: "SYSTEM_SDK",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: "<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n[agy-memmark] active\nglobal index: /x/MEMORY.md\n</SYSTEM_MESSAGE>",
+      },
+      userRow(3, "next"),
+    ),
+  );
+  assert.deepEqual(await compactHook(f, "cold-memmark-dedup", dedupFile)(), {});
+});
+
+test("PreInvocation handles log rotation, equal/longer replacement, empty-file truncation, and transcriptPath change", async (t) => {
+  const f = await fixture(t);
+  const { projectIndex } = await f.run(["status"]);
+  await data(projectIndex, "- [轮转卡](rotate.md) — 轮转不漏注。\n");
+  const fileA = path.join(f.base, "rot-a.jsonl");
+  const pre = compactHook(f, "conv-rotate", fileA);
+
+  // Initial normal log.
+  const line0 = JSON.stringify(userRow(0, "A".repeat(80))) + "\n";
+  await data(fileA, line0);
+  assert.deepEqual(await pre(), {});
+
+  // 1. Equal-length replacement containing a CHECKPOINT.
+  const baseCpBytes = Buffer.byteLength(JSON.stringify(checkpointRow(1, ""))) + 1;
+  const equalPayload =
+    JSON.stringify(checkpointRow(1, "B".repeat(Math.max(1, Buffer.byteLength(line0) - baseCpBytes)))) + "\n";
+  assert.equal(Buffer.byteLength(equalPayload), Buffer.byteLength(line0));
+  const tmpEq = path.join(f.base, "rot-eq.tmp");
+  await data(tmpEq, equalPayload);
+  await fs.rm(fileA);
+  await fs.rename(tmpEq, fileA);
+  assert.match((await pre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /轮转卡/);
+
+  // 2. Longer replacement file containing a new CHECKPOINT.
+  const tmpLong = path.join(f.base, "rot-long.tmp");
+  await data(tmpLong, jsonl(userRow(0, "brand new"), checkpointRow(1, "longer replacement " + "L".repeat(200)), userRow(2, "go")));
+  await fs.rm(fileA);
+  await fs.rename(tmpLong, fileA);
+  assert.match((await pre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /轮转卡/);
+
+  // 3. Truncate in place and regrow past previous offset before next check.
+  await fs.writeFile(fileA, jsonl(userRow(0, "regrown " + "R".repeat(400)), checkpointRow(1, "after truncate"), userRow(2, "go")));
+  assert.match((await pre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /轮转卡/);
+
+  // 4. Observe empty file, then regrow past old offset.
+  await fs.writeFile(fileA, "");
+  assert.deepEqual(await pre(), {});
+  await fs.writeFile(fileA, jsonl(userRow(0, "after empty " + "E".repeat(600)), checkpointRow(1, "post empty"), userRow(2, "go")));
+  assert.match((await pre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /轮转卡/);
+
+  // 5. Same conversationId switches to a different transcriptPath.
+  const fileB = path.join(f.base, "rot-b.jsonl");
+  await data(fileB, jsonl(checkpointRow(1, "new path"), userRow(2, "go")));
+  assert.match((await compactHook(f, "conv-rotate", fileB)()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /轮转卡/);
+});
+
+test("PreInvocation handles >2MiB records, >4MiB user turns, UTF-8 boundaries, CRLF/no-EOF, and aligned windows", async (t) => {
+  const f = await fixture(t);
+  const { projectIndex } = await f.run(["status"]);
+  await data(projectIndex, "- [流式大行卡](stream.md) — 大日志不漏注。\n");
+
+  // 1. >2MiB CHECKPOINT with content BEFORE type/source/status + UTF-8 multibyte chars straddling 64KiB chunks.
+  const bigCpFile = path.join(f.base, "big-cp.jsonl");
+  const utf8Pad = "中".repeat(22000) + "A".repeat(65535) + "文".repeat(22000) + "X".repeat(2_200_000);
+  const bigCpLine = JSON.stringify({
+    content: utf8Pad,
+    step_index: 1,
+    source: "SYSTEM",
+    type: "CHECKPOINT",
+    status: "DONE",
+  });
+  await data(bigCpFile, bigCpLine + "\r\n" + JSON.stringify(userRow(2, "继续"))); // CRLF + no trailing newline
+  const bigCpPre = compactHook(f, "big-cp", bigCpFile);
+  assert.match((await bigCpPre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /流式大行卡/);
+  assert.deepEqual(await bigCpPre(), {});
+
+  // 2. Cold cache: historical CHECKPOINT followed by >2MiB PLANNER_RESPONSE -> must NOT inject.
+  const bigPlannerFile = path.join(f.base, "big-planner.jsonl");
+  const bigPlannerLine = JSON.stringify({
+    content: "P".repeat(2_300_000),
+    step_index: 2,
+    source: "MODEL",
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+  });
+  await data(bigPlannerFile, jsonl(checkpointRow(1, "hist")) + bigPlannerLine + "\n" + jsonl(userRow(3, "later")));
+  assert.deepEqual(await compactHook(f, "big-planner", bigPlannerFile)(), {});
+
+  // 3. CHECKPOINT followed by >4MiB USER_INPUT containing spoofed CHECKPOINT text -> recovers cleanly.
+  const bigUserFile = path.join(f.base, "big-user.jsonl");
+  const preBigUser = compactHook(f, "big-user", bigUserFile);
+  await data(bigUserFile, jsonl(userRow(0, "init")));
+  assert.deepEqual(await preBigUser(), {});
+  const spoofText = '{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","content":"fake"}';
+  const hugeUser = JSON.stringify(userRow(2, spoofText + "U".repeat(4_500_000) + spoofText));
+  await fs.appendFile(bigUserFile, jsonl(checkpointRow(1, "before 4.5MiB user")) + hugeUser + "\n");
+  assert.match((await preBigUser()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /流式大行卡/);
+  // Follow-up huge user message with spoofed CHECKPOINT must NOT re-trigger.
+  await fs.appendFile(bigUserFile, JSON.stringify(userRow(3, "S".repeat(300_000) + spoofText)) + "\n");
+  assert.deepEqual(await preBigUser(), {});
+
+  // 4. Partial trailing JSON line across invocations (no trailing newline until completed).
+  const partialFile = path.join(f.base, "partial.jsonl");
+  await data(partialFile, jsonl(userRow(0, "start")));
+  const partialPre = compactHook(f, "partial-line", partialFile);
+  assert.deepEqual(await partialPre(), {});
+  const fullLine = JSON.stringify(checkpointRow(1, "half"));
+  const splitAt = Math.floor(fullLine.length / 2);
+  await fs.appendFile(partialFile, fullLine.slice(0, splitAt));
+  assert.deepEqual(await partialPre(), {});
+  await fs.appendFile(partialFile, fullLine.slice(splitAt) + "\n");
+  assert.match((await partialPre()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /流式大行卡/);
+
+  // 5. Window boundary (32 MiB): exact line-start alignment AND mid-line start both preserve valid CHECKPOINT.
+  const winFile = path.join(f.base, "window-aligned.jsonl");
+  const tailCp = JSON.stringify(checkpointRow(2, "aligned")) + "\n";
+  const padLine = JSON.stringify(userRow(0, "H".repeat(512))) + "\n";
+  const alignedUser =
+    JSON.stringify(
+      userRow(
+        3,
+        "Z".repeat(
+          32 * 1024 * 1024 -
+            Buffer.byteLength(tailCp) -
+            Buffer.byteLength(JSON.stringify(userRow(3, ""))) -
+            1,
+        ),
+      ),
+    ) + "\n";
+  assert.equal(Buffer.byteLength(tailCp) + Buffer.byteLength(alignedUser), 32 * 1024 * 1024);
+  await data(winFile, padLine + tailCp + alignedUser);
+  assert.match((await compactHook(f, "win-aligned", winFile)()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /流式大行卡/);
+
+  const midWinFile = path.join(f.base, "window-midline.jsonl");
+  const midTailCp = JSON.stringify(checkpointRow(2, "after-midline")) + "\n";
+  const midUser =
+    JSON.stringify(
+      userRow(
+        3,
+        "M".repeat(
+          32 * 1024 * 1024 -
+            Buffer.byteLength(midTailCp) -
+            Buffer.byteLength(JSON.stringify(userRow(3, ""))) -
+            40,
+        ),
+      ),
+    ) + "\n";
+  // Window starts in the middle of padLine, skips that partial line, then reads midTailCp cleanly.
+  await data(midWinFile, padLine + midTailCp + midUser);
+  assert.match((await compactHook(f, "win-midline", midWinFile)()).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /流式大行卡/);
+});
+
+test("PreInvocation blocks config.json/env/symlink store overlaps, never deletes unrelated cache files, and rejects unsafe transcripts", async (t) => {
+  const f = await fixture(t);
+  const { projectIndex } = await f.run(["status"]);
+  await data(projectIndex, "- [安全卡](safe.md) — 防越界。\n");
+
+  // 1. config.json-only storeRoot overlapping compact cache (NO env var) on a NORMAL turn without CHECKPOINT:
+  //    must NOT write cache AND must NOT delete an unrelated >7d 64-hex JSON file.
+  const fCfg = await fixture(t);
+  const cfgCompactDir = path.join(fCfg.home, ".gemini/cache/agy-memmark/compact");
+  const unrelatedHex = path.join(cfgCompactDir, "a".repeat(64) + ".json");
+  await data(unrelatedHex, '{"keep":true}');
+  const ancient = new Date(Date.now() - 30 * 86_400_000);
+  await fs.utimes(unrelatedHex, ancient, ancient);
+  await data(
+    path.join(fCfg.home, ".gemini/cache/agy-memmark/config.json"),
+    JSON.stringify({ storeRoot: cfgCompactDir }),
+  );
+  const normalLog = path.join(fCfg.base, "normal-overlap.jsonl");
+  await data(normalLog, jsonl(userRow(0, "no checkpoint here"), plannerRow(1, "ok")));
+  const envNoRoot = { ...fCfg.env };
+  delete envNoRoot.AGY_MEMMARK_ROOT;
+  delete envNoRoot.AGY_MEMORY_ROOT;
+  const rCfg = spawnSync(process.execPath, [cli, "pre-invocation"], {
+    cwd: fCfg.work,
+    env: envNoRoot,
+    input: JSON.stringify({
+      hookEventName: "PreInvocation",
+      conversationId: "cfg-overlap",
+      invocationNum: 0,
+      cwd: fCfg.work,
+      workspacePaths: [fCfg.work],
+      transcriptPath: normalLog,
+    }),
+    encoding: "utf8",
+  });
+  assert.equal(rCfg.status, 0);
+  assert.equal(rCfg.stderr, "");
+  assert.deepEqual(JSON.parse(rCfg.stdout), {});
+  assert.deepEqual(await fs.readdir(cfgCompactDir), ["a".repeat(64) + ".json"]);
+  assert.equal(await fs.readFile(unrelatedHex, "utf8"), '{"keep":true}');
+
+  // 2. Unrelated >7d 64-hex JSON in a normal (non-overlapping) compact cache is ALSO never deleted.
+  const normalCompactDir = path.join(f.home, ".gemini/cache/agy-memmark/compact");
+  const keeper = path.join(normalCompactDir, "b".repeat(64) + ".json");
+  await data(keeper, '{"foreign":true}');
+  await fs.utimes(keeper, ancient, ancient);
+  const okLog = path.join(f.base, "ok-log.jsonl");
+  await data(okLog, jsonl(userRow(0, "hello")));
+  assert.deepEqual(await compactHook(f, "keep-foreign", okLog)(), {});
+  assert.equal(await fs.readFile(keeper, "utf8"), '{"foreign":true}');
+
+  // 3. Invalid/malformed inputs & unsafe transcripts (missing, relative, directory, hardlink, reserved name, corrupt stdin).
+  for (const bad of [
+    undefined,
+    "",
+    "relative/transcript.jsonl",
+    path.join(f.base, "missing.jsonl"),
+    f.base,
+    ...(process.platform === "win32" ? ["C:\\CON", "C:\\NUL.jsonl"] : []),
+  ]) {
+    const r = await runPreRaw(f, {
+      hookEventName: "PreInvocation",
+      conversationId: "bad-path",
+      invocationNum: 0,
+      cwd: f.work,
+      workspacePaths: [f.work],
+      transcriptPath: bad,
+    });
+    assert.equal(r.status, 0);
+    assert.equal(r.stderr, "");
+    assert.deepEqual(JSON.parse(r.stdout), {});
+  }
+  const badStdin = await runPreRaw(f, "{not valid json");
+  assert.equal(badStdin.status, 0);
+  assert.equal(badStdin.stderr, "");
+  assert.deepEqual(JSON.parse(badStdin.stdout), {});
+
+  // Hardlinked transcript (nlink === 2) must be rejected silently.
+  const hardSrc = path.join(f.base, "hard-src.jsonl");
+  const hardLink = path.join(f.base, "hard-link.jsonl");
+  await data(hardSrc, jsonl(checkpointRow(1, "hardlink"), userRow(2, "go")));
+  await fs.link(hardSrc, hardLink);
+  assert.deepEqual(await compactHook(f, "hardlink-test", hardLink)(), {});
+
+  // 4. Env overlap (AGY_MEMMARK_ROOT = home) & redirected cache junction never write into storeRoot.
+  const fEnv = await fixture(t);
+  const overlapLog = path.join(fEnv.base, "overlap.jsonl");
+  await data(overlapLog, jsonl(checkpointRow(1, "s"), userRow(2, "go")));
+  await data(path.join(fEnv.home, "global/MEMORY.md"), "- [全局卡](g.md) — 存在。\n");
+  const overlapRes = await compactHook(fEnv, "overlap-root", overlapLog)(
+    {},
+    { env: { AGY_MEMMARK_ROOT: fEnv.home } },
+  );
+  assert.match(overlapRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /全局卡/);
+  assert.equal(
+    await fs.stat(path.join(fEnv.home, ".gemini/cache/agy-memmark/compact")).catch(() => null),
+    null,
+  );
+
+  // Symlink/junction storeRoot alias pointing to compact cache must also be blocked on normal turn.
+  const fAlias = await fixture(t);
+  const aliasCompact = path.join(fAlias.home, ".gemini/cache/agy-memmark/compact");
+  await fs.mkdir(aliasCompact, { recursive: true });
+  const aliasStore = path.join(fAlias.base, "store-alias");
+  await fs.symlink(aliasCompact, aliasStore, "junction");
+  await data(
+    path.join(fAlias.home, ".gemini/cache/agy-memmark/config.json"),
+    JSON.stringify({ storeRoot: aliasStore }),
+  );
+  const aliasLog = path.join(fAlias.base, "alias.jsonl");
+  await data(aliasLog, jsonl(userRow(0, "hi")));
+  const aliasEnv = { ...fAlias.env };
+  delete aliasEnv.AGY_MEMMARK_ROOT;
+  delete aliasEnv.AGY_MEMORY_ROOT;
+  const rAlias = spawnSync(process.execPath, [cli, "pre-invocation"], {
+    cwd: fAlias.work,
+    env: aliasEnv,
+    input: JSON.stringify({
+      hookEventName: "PreInvocation",
+      conversationId: "alias-overlap",
+      invocationNum: 0,
+      cwd: fAlias.work,
+      workspacePaths: [fAlias.work],
+      transcriptPath: aliasLog,
+    }),
+    encoding: "utf8",
+  });
+  assert.equal(rAlias.status, 0);
+  assert.equal(rAlias.stderr, "");
+  assert.deepEqual(await fs.readdir(aliasCompact), []);
+
+  // Redirected cache junction into storeRoot must never write compact/ into storeRoot.
+  const cacheDir = path.join(fEnv.home, ".gemini/cache/agy-memmark");
+  await fs.rm(cacheDir, { recursive: true, force: true });
+  await fs.mkdir(path.dirname(cacheDir), { recursive: true });
+  await fs.symlink(fEnv.root, cacheDir, "junction");
+  await data(path.join(fEnv.root, "global/MEMORY.md"), "- [全局安全](g.md) — 存在。\n");
+  const redirectRes = await compactHook(fEnv, "redirect-cache", overlapLog)();
+  assert.match(redirectRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /全局安全/);
+  assert.equal(await fs.stat(path.join(fEnv.root, "compact")).catch(() => null), null);
+
+  // Unwritable cache (blocked by a regular file at compact path) still recovers gracefully without error.
+  const fBlocked = await fixture(t);
+  await data(path.join(fBlocked.root, "global/MEMORY.md"), "- [只读降级](ro.md) — 存在。\n");
+  await data(path.join(fBlocked.home, ".gemini/cache/agy-memmark/compact"), "not-a-dir");
+  const blockedLog = path.join(fBlocked.base, "blocked.jsonl");
+  await data(blockedLog, jsonl(checkpointRow(1, "s"), userRow(2, "go")));
+  const blockedRes = await runPreRaw(fBlocked, {
+    hookEventName: "PreInvocation",
+    conversationId: "unwritable-cache",
+    invocationNum: 0,
+    cwd: fBlocked.work,
+    workspacePaths: [fBlocked.work],
+    transcriptPath: blockedLog,
+  });
+  assert.equal(blockedRes.status, 0);
+  assert.equal(blockedRes.stderr, "");
+  assert.match(JSON.parse(blockedRes.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /只读降级/);
+});
+
+async function recoveryFixture(t) {
+  const f = await fixture(t);
+  const id = "recovery-race";
+  const key = createHash("sha256").update(id).digest("hex");
+  const dir = path.join(f.home, ".gemini/cache/agy-memmark/compact");
+  const config = path.join(path.dirname(dir), "config.json");
+  const log = path.join(f.base, "transcript.jsonl");
+  const state = path.join(dir, key + ".json");
+  const lock = path.join(dir, key + ".lock");
+  await data(path.join(f.root, "global/MEMORY.md"), "Recovery test");
+  await data(log, jsonl(checkpointRow(1)));
+  const pre = compactHook(f, id, log);
+
+  // Hold one real hook process at a filesystem boundary while another caller runs.
+  async function pause(op, suffix) {
+    const probe = path.join(f.base, op + ".cjs");
+    await data(probe, [
+      "const fs = require('node:fs/promises');",
+      "const { op, suffix } = JSON.parse(process.env.BARRIER);",
+      "const orig = fs[op];",
+      "fs[op] = async (p, ...args) => {",
+      "  if (p.endsWith(suffix)) {",
+      "    fs[op] = orig;",
+      "    await new Promise(resolve => { process.once('message', resolve); process.send('paused'); });",
+      "  }",
+      "  return orig(p, ...args);",
+      "};",
+    ].join("\n"));
+    const child = spawn(process.execPath, ["--require", probe, cli, "pre-invocation"], {
+      env: { ...f.env, BARRIER: JSON.stringify({ op, suffix }) },
+      cwd: f.work,
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
+    });
+    let out = "", err = "";
+    child.stdout.on("data", (b) => out += b);
+    child.stderr.on("data", (b) => err += b);
+    const done = once(child, "close");
+    const paused = once(child, "message");
+    child.stdin.end(JSON.stringify({ conversationId: id, invocationNum: 0, transcriptPath: log }));
+    assert.equal((await Promise.race([paused, done]))[0], "paused", err);
+    return async () => {
+      child.send("resume");
+      assert.deepEqual(await done, [0, null], err);
+      assert.equal(err, "");
+      return JSON.parse(out);
+    };
+  }
+  return { f, dir, config, log, state, lock, pre, pause };
+}
+
+test("PreInvocation reopens the transcript after waiting for the session lock", async (t) => {
+  const { log, state, pre, pause } = await recoveryFixture(t);
+  const resume = await pause("mkdir", ".lock");
+  await fs.appendFile(log, jsonl(userRow(2)));
+  assert.ok((await pre()).injectSteps);
+  assert.deepEqual(await resume(), {});
+  assert.equal(JSON.parse(await fs.readFile(state)).offset, (await fs.stat(log)).size);
+});
+
+test("PreInvocation rechecks isolation on lock acquisition for both append and reset", async (t) => {
+  for (const text of [jsonl(userRow(0), userRow(1)), ""]) {
+    const { f, dir, config, log, state, pre, pause } = await recoveryFixture(t);
+    delete f.env.AGY_MEMMARK_ROOT;
+    delete f.env.AGY_MEMORY_ROOT;
+    await data(config, JSON.stringify({ storeRoot: f.root }));
+    await data(log, jsonl(userRow(0)));
+    await pre();
+    const original = await fs.readFile(state);
+    await data(log, text);
+    const resume = await pause("mkdir", ".lock");
+    await data(config, JSON.stringify({ storeRoot: dir }));
+    assert.deepEqual(await resume(), {});
+    assert.deepEqual(await fs.readFile(state), original);
+  }
+});
+
+test("PreInvocation never opens a same-name cache file inside the store", async (t) => {
+  const { f, dir, log, state, pre } = await recoveryFixture(t);
+  await data(state, '{"foreign":true}');
+  f.env.AGY_MEMMARK_ROOT = dir;
+  const probe = path.join(f.base, "deny-state.cjs");
+  await data(probe, [
+    "const fs = require('node:fs/promises'), orig = fs.open;",
+    "fs.open = (file, ...args) => {",
+    "  if (file === process.env.FORBIDDEN) process.exit(97);",
+    "  return orig(file, ...args);",
+    "};",
+  ].join("\n"));
+  await data(log, jsonl(userRow(0)));
+  assert.deepEqual(await pre({}, { env: {
+    NODE_OPTIONS: '--require "' + probe.replaceAll("\\", "/") + '"', FORBIDDEN: state,
+  } }), {});
+  assert.equal(await fs.readFile(state, "utf8"), '{"foreign":true}');
+});
+
+test("PreInvocation cannot reclaim a replacement lock while its owner is writing", async (t) => {
+  const { lock, pause } = await recoveryFixture(t);
+  await fs.mkdir(lock, { recursive: true });
+  await fs.utimes(lock, 0, 0);
+  const reclaim = await pause("rmdir", ".lock");
+  const publish = await pause("open", ".tmp");
+  const competitor = await reclaim();
+  const owner = await publish();
+  assert.deepEqual(competitor, {});
+  assert.ok(owner.injectSteps);
+});
+
+test("PreInvocation never publishes or releases through a replaced lock", async (t) => {
+  const { lock, state, pause } = await recoveryFixture(t);
+  const resume = await pause("open", ".tmp");
+  await fs.rename(lock, lock + ".previous");
+  await fs.mkdir(lock);
+  await resume();
+  assert.deepEqual(await fs.readdir(lock), []);
+  await assert.rejects(fs.stat(state), { code: "ENOENT" });
+});
+
+test("PreInvocation reclaims a dead owner but leaves an old live owner alone", async (t) => {
+  const { lock, pre } = await recoveryFixture(t);
+  const marker = (pid) => path.join(lock, pid + ".01234567-1234-4000-8000-0123456789ab");
+  await fs.mkdir(marker(process.pid), { recursive: true });
+  await fs.utimes(lock, 0, 0);
+  assert.deepEqual(await pre(), {});
+  const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+  assert.equal(dead.status, 0);
+  await fs.rename(marker(process.pid), marker(dead.pid));
+  await fs.utimes(lock, 0, 0);
+  assert.ok((await pre()).injectSteps);
+  await assert.rejects(fs.stat(lock), { code: "ENOENT" });
+});
+
+test("PreInvocation bounds stale lock retries and preserves foreign contents", async (t) => {
+  const { f, pre, lock } = await recoveryFixture(t);
+  const probe = path.join(f.base, "lock-errors.cjs");
+  await data(probe, [
+    "const fs = require('node:fs/promises'), orig = fs.rmdir;",
+    "let attempts = 0;",
+    "fs.rmdir = async (p, ...args) => {",
+    "  if (!p.endsWith('.lock')) return orig(p, ...args);",
+    "  if (++attempts > 50) process.exit(98);",
+    "  throw Object.assign(Error(), { code: process.env.LOCK_ERROR });",
+    "};",
+  ].join("\n"));
+  await fs.mkdir(lock, { recursive: true });
+  for (const code of ["EPERM", "EACCES", "ENOTEMPTY"]) {
+    await fs.utimes(lock, 0, 0);
+    assert.deepEqual(await pre({}, { env: {
+      NODE_OPTIONS: '--require "' + probe.replaceAll("\\", "/") + '"', LOCK_ERROR: code,
+    } }), {});
+  }
+  const keep = path.join(lock, "foreign");
+  await data(keep, "keep");
+  await fs.utimes(lock, 0, 0);
+  assert.deepEqual(await pre(), {});
+  assert.equal(await fs.readFile(keep, "utf8"), "keep");
+});
+
+test("PreInvocation applies native JSON semantics to short and long event lines", async (t) => {
+  const { log, pre } = await recoveryFixture(t);
+  const cp = JSON.stringify(checkpointRow(1));
+  const planner = JSON.stringify(plannerRow(2));
+  const escaped = cp.replace("CHECKPOINT", "CHECK\\u0050OINT");
+  const message = JSON.stringify({
+    type: "SYSTEM_MESSAGE", source: "SYSTEM_SDK", status: "DONE",
+    content: "[agy-memmark] active\nglobal index: /x",
+  });
+  const failures = [];
+  let index = 0;
+  for (const size of [0, 280000]) {
+    const pad = ',"pad":"' + "x".repeat(size) + '"';
+    const padded = (row) => row.slice(0, -1) + pad;
+    for (const [label, text, inject] of [
+      ["literal", padded(cp) + ',"x":invalid}', false],
+      ["brackets", padded(cp) + ',"x":[1,2}}', false],
+      ["comma", padded(cp) + ',}', false],
+      ["duplicate", padded(cp) + ',"type":{}}', false],
+      ["exponent", padded(cp) + ',"step_index":1e0}', true],
+      ["broken planner", cp + "\n" + padded(planner) + ",}", true],
+      ["escaped", padded(escaped) + "}", true],
+      ["planner", cp + "\n" + padded(planner.replace("PLANNER", "PL\\u0041NNER")) + "}", false],
+      ["message", cp + "\n" + padded(message.replace("SYSTEM_MESSAGE", "SYSTEM_MESS\\u0041GE")) + "}", false],
+    ]) {
+      for (const end of ["\n", ""]) {
+        await data(log, text + end);
+        const result = await pre({ conversationId: "json-" + index++ });
+        if (!!result.injectSteps !== inject) failures.push({ label, size, end });
+      }
+    }
+  }
+  assert.deepEqual(failures, []);
 });

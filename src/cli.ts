@@ -38,6 +38,7 @@ async function startupText() {
 async function run() {
   if (
     cmd === "session-start" ||
+    cmd === "pre-invocation" ||
     cmd === "pre-tool-use" ||
     cmd === "post-tool-use" ||
     cmd === "stop"

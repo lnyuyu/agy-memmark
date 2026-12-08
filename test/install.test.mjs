@@ -71,23 +71,28 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
     await fs.readFile(path.join(target, "hooks.json"), "utf8"),
   )["agy-memmark"];
   assert.equal(hooks.PostToolUse[0].matcher, "write_file|edit_file");
+  assert.equal(hooks.PreInvocation.length, 1);
+  assert.equal(hooks.PreInvocation[0].timeout, 5);
+  assert.equal(hooks.PreInvocation[0].matcher, undefined);
   assert.equal(hooks.Stop.length, 1);
   assert.equal(hooks.Stop[0].timeout, 5);
   assert.equal(hooks.Stop[0].matcher, undefined);
-  for (const [handler, expect] of [
-    [hooks.SessionStart[0], {}],
-    [hooks.PreToolUse[0].hooks[0], { decision: "allow" }],
-    [hooks.PostToolUse[0].hooks[0], {}],
-    [hooks.Stop[0], {}],
+  for (const [handler, expect, input] of [
+    [hooks.SessionStart[0], {}, { conversationId: "offline-install" }],
+    [hooks.PreInvocation[0], {}, { hookEventName: "PreInvocation", conversationId: "offline-install", invocationNum: 0 }],
+    [hooks.PreToolUse[0].hooks[0], { decision: "allow" }, { conversationId: "offline-install" }],
+    [hooks.PostToolUse[0].hooks[0], {}, { conversationId: "offline-install" }],
+    [hooks.Stop[0], {}, { conversationId: "offline-install" }],
   ]) {
     const r = spawnSync(handler.command, {
       shell: true,
       cwd: target,
       env: { ...env, PATH: "" },
-      input: JSON.stringify({ conversationId: "offline-install" }),
+      input: JSON.stringify(input),
       encoding: "utf8",
     });
     assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, "");
     assert.deepEqual(JSON.parse(r.stdout), expect);
   }
   assert.deepEqual(await fs.readdir(store), []);

@@ -1,5 +1,5 @@
 // src/cli.ts
-import path10 from "node:path";
+import path11 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/store.ts
@@ -1206,12 +1206,403 @@ async function archive(root, cwd, branch) {
 }
 
 // src/hooks.ts
-import path8 from "node:path";
+import path9 from "node:path";
+import fs9 from "node:fs/promises";
+
+// src/compact.ts
+import { constants as fsConstants } from "node:fs";
 import fs8 from "node:fs/promises";
+import os4 from "node:os";
+import path8 from "node:path";
+import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
+var compactCache = path8.join(path8.dirname(configFile), "compact");
+var stateVersion = 2;
+var maxScanBytes = 32 * 1024 * 1024;
+var fingerprintBytes = 512;
+var contentPrefixLimit = 1024;
+var lockWaitMs = 800;
+var lockRetryMs = 20;
+var staleLockMs = 15e3;
+var memmarkSnapshotPattern = /(?:^|\n)\[agy-memmark\] (?:global|new|active|ambiguous)\r?\nglobal index: /;
+var hash2 = (data) => createHash4("sha256").update(data).digest("hex");
+var sessionKey2 = (id) => typeof id === "string" && id.trim() ? hash2(id) : "";
+var fold = (p) => process.platform === "win32" || process.platform === "darwin" ? p.normalize("NFC").toLowerCase() : p;
+function pathsOverlap(a, b) {
+  const left = fold(path8.resolve(a));
+  const right = fold(path8.resolve(b));
+  return within(left, right) || within(right, left);
+}
+function validTranscriptPath(file) {
+  if (typeof file !== "string" || !file || /[\u0000-\u001f]/.test(file) || !absoluteFile(file))
+    return false;
+  if (process.platform === "win32") {
+    if (/^[\\/]{2}[?.][\\/]/.test(file)) return false;
+    const root = path8.parse(file).root;
+    const parts = file.slice(root.length).split(/[\\/]+/).filter(Boolean);
+    for (const part of parts) {
+      if (/[<>:"|?*]|[. ]$/.test(part) || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part))
+        return false;
+    }
+  }
+  return true;
+}
+async function openVerifiedTranscript(file) {
+  if (!validTranscriptPath(file)) return null;
+  let lst;
+  try {
+    lst = await fs8.lstat(file, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (!lst.isFile() || lst.nlink !== 1n) return null;
+  const flags = fsConstants.O_RDONLY | (process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+  let handle2;
+  try {
+    handle2 = await fs8.open(file, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const fdStat = await handle2.stat({ bigint: true });
+    if (!fdStat.isFile() || fdStat.nlink !== 1n || fdStat.dev !== lst.dev || fdStat.ino !== lst.ino) {
+      await handle2.close().catch(() => {
+      });
+      return null;
+    }
+    const realPath = await fs8.realpath(file);
+    const realStat = await fs8.lstat(realPath, { bigint: true });
+    if (!realStat.isFile() || realStat.nlink !== 1n || realStat.dev !== fdStat.dev || realStat.ino !== fdStat.ino) {
+      await handle2.close().catch(() => {
+      });
+      return null;
+    }
+    const size = Number(fdStat.size);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      await handle2.close().catch(() => {
+      });
+      return null;
+    }
+    return {
+      handle: handle2,
+      size,
+      dev: String(fdStat.dev),
+      ino: String(fdStat.ino),
+      pathHash: hash2(fold(realPath))
+    };
+  } catch {
+    await handle2.close().catch(() => {
+    });
+    return null;
+  }
+}
+async function cacheDirectory2() {
+  const home = await fs8.realpath(os4.homedir());
+  const dir = path8.join(home, path8.relative(os4.homedir(), compactCache));
+  return direct(home, dir, dir);
+}
+async function resolveConfiguredStoreRoot() {
+  const envRoot = process.env.AGY_MEMMARK_ROOT ?? process.env.AGY_MEMORY_ROOT;
+  let setting = envRoot;
+  if (setting === void 0) {
+    const cfgStat = await exists(configFile);
+    if (cfgStat) {
+      if (!cfgStat.isFile() || cfgStat.nlink !== 1) return null;
+      const { text, more } = await small(configFile, 16384);
+      if (more) return null;
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        return null;
+      setting = parsed.storeRoot;
+    }
+  }
+  if (setting !== void 0 && (typeof setting !== "string" || !absoluteFile(setting)))
+    return null;
+  const configured = path8.resolve(
+    setting ?? path8.join(os4.homedir(), ".gemini/memory")
+  );
+  return projected(configured);
+}
+async function safeCacheDirectory() {
+  try {
+    const dir = await cacheDirectory2();
+    const root = await resolveConfiguredStoreRoot();
+    return root && !pathsOverlap(root, dir) ? dir : null;
+  } catch {
+    return null;
+  }
+}
+async function readState(dir, key) {
+  try {
+    const target = await direct(dir, dir, path8.join(dir, key + ".json"));
+    const st = await exists(target);
+    if (!st || !st.isFile() || st.nlink !== 1) return null;
+    const { text, more } = await small(target, 4096);
+    if (more) return null;
+    const d = JSON.parse(text);
+    if (d?.v === stateVersion && typeof d.pathHash === "string" && /^[a-f0-9]{64}$/.test(d.pathHash) && typeof d.dev === "string" && typeof d.ino === "string" && typeof d.offset === "number" && Number.isInteger(d.offset) && d.offset >= 0 && typeof d.checkpointOffset === "number" && Number.isInteger(d.checkpointOffset) && d.checkpointOffset >= -1 && typeof d.headHash === "string" && typeof d.tailHash === "string") {
+      return {
+        v: 2,
+        pathHash: d.pathHash,
+        dev: d.dev,
+        ino: d.ino,
+        offset: d.offset,
+        checkpointOffset: d.checkpointOffset,
+        headHash: d.headHash,
+        tailHash: d.tailHash
+      };
+    }
+  } catch {
+  }
+  return null;
+}
+async function ownsLock({ dir, owner }) {
+  if (await safeCacheDirectory() !== dir) return false;
+  const marker2 = await direct(dir, dir, owner);
+  return (await exists(marker2))?.isDirectory() === true;
+}
+async function writeState(lock, key, state) {
+  if (!await ownsLock(lock)) return;
+  const { dir } = lock;
+  const target = await direct(dir, dir, path8.join(dir, key + ".json"));
+  const tmp = path8.join(dir, key + "." + randomUUID3() + ".tmp");
+  const handle2 = await fs8.open(tmp, "wx", 384);
+  try {
+    try {
+      await handle2.writeFile(JSON.stringify(state));
+    } finally {
+      await handle2.close();
+    }
+    if (!await ownsLock(lock)) throw Error("Lost compact lock");
+    await fs8.rename(tmp, target);
+  } catch (error) {
+    if (await safeCacheDirectory() === dir)
+      await fs8.unlink(tmp).catch(() => {
+      });
+    throw error;
+  }
+}
+async function readExact(handle2, start, length) {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.alloc(length);
+  let filled = 0;
+  while (filled < length) {
+    const { bytesRead } = await handle2.read(
+      buf,
+      filled,
+      length - filled,
+      start + filled
+    );
+    if (!bytesRead) break;
+    filled += bytesRead;
+  }
+  return filled === length ? buf : buf.subarray(0, filled);
+}
+async function computeFingerprints(handle2, offset) {
+  if (offset <= 0) return { headHash: "", tailHash: "" };
+  const headLen = Math.min(fingerprintBytes, offset);
+  const headBuf = await readExact(handle2, 0, headLen);
+  const headHash = hash2(headBuf);
+  const tailStart = Math.max(0, offset - fingerprintBytes);
+  const tailLen = offset - tailStart;
+  const tailBuf = tailStart === 0 && tailLen === headLen ? headBuf : await readExact(handle2, tailStart, tailLen);
+  return { headHash, tailHash: hash2(tailBuf) };
+}
+async function isContinuous(t, state) {
+  if (state.pathHash !== t.pathHash || state.dev !== t.dev || state.ino !== t.ino || t.size < state.offset)
+    return false;
+  if (state.offset === 0) return state.headHash === "" && state.tailHash === "";
+  const fp = await computeFingerprints(t.handle, state.offset);
+  return fp.headHash === state.headHash && fp.tailHash === state.tailHash;
+}
+var delay = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
+async function retireLock(dir, lock) {
+  const st = await exists(lock);
+  if (!st?.isDirectory() || Date.now() - st.mtimeMs <= staleLockMs) return;
+  await direct(dir, dir, lock);
+  const entries = await fs8.readdir(lock);
+  if (entries.length) {
+    if (entries.length !== 1) return;
+    const match = /^([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.exec(
+      entries[0]
+    );
+    if (!match) return;
+    try {
+      process.kill(Number(match[1]), 0);
+      return;
+    } catch (error) {
+      if (code(error) !== "ESRCH") return;
+    }
+    const owner = path8.join(lock, entries[0]);
+    if (!await ownsLock({ dir, owner })) return;
+    await fs8.rmdir(owner);
+  }
+  if (await safeCacheDirectory() === dir) await fs8.rmdir(lock);
+}
+async function releaseSessionLock(lock) {
+  if (!await ownsLock(lock)) return;
+  await fs8.rmdir(lock.owner);
+  await fs8.rmdir(path8.dirname(lock.owner));
+}
+async function acquireSessionLock(dir, key) {
+  if (await safeCacheDirectory() !== dir) return "busy";
+  try {
+    await privateDir(dir);
+  } catch {
+    return "unavailable";
+  }
+  const lock = path8.join(dir, key + ".lock");
+  const name = process.pid + "." + randomUUID3();
+  const owner = path8.join(lock, name);
+  const deadline = Date.now() + lockWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      await fs8.mkdir(lock, { mode: 448 });
+    } catch (error) {
+      if (code(error) !== "EEXIST") return "unavailable";
+      await retireLock(dir, lock).catch(() => {
+      });
+      await delay(lockRetryMs);
+      if (await safeCacheDirectory() !== dir) return "busy";
+      continue;
+    }
+    if (await safeCacheDirectory() !== dir) return "busy";
+    await direct(dir, dir, lock);
+    await fs8.mkdir(owner, { mode: 448 });
+    const entries = await fs8.readdir(lock);
+    if (entries.length === 1 && entries[0] === name) return { dir, owner };
+    await releaseSessionLock({ dir, owner }).catch(() => {
+    });
+    return "busy";
+  }
+  return "busy";
+}
+function parseEvent(line) {
+  const obj = JSON.parse(line.toString("utf8"));
+  if (!obj || typeof obj !== "object" || Array.isArray(obj) || obj.status !== "DONE")
+    return null;
+  if (obj.type === "CHECKPOINT" && obj.source === "SYSTEM" && typeof obj.content === "string" && obj.content.length > 0 && (obj.step_index === void 0 || Number.isInteger(obj.step_index) && obj.step_index >= 0))
+    return "checkpoint";
+  if (obj.type === "PLANNER_RESPONSE" && obj.source === "MODEL") return "planner";
+  if (obj.type === "SYSTEM_MESSAGE" && (obj.source === "SYSTEM_SDK" || obj.source === "SYSTEM") && typeof obj.content === "string" && memmarkSnapshotPattern.test(obj.content.slice(0, contentPrefixLimit)))
+    return "memmark";
+  return null;
+}
+async function scanTranscript(t, fromOffset) {
+  const start = Math.max(fromOffset, t.size - maxScanBytes);
+  const droppedPrefix = start > fromOffset;
+  let skipFirstLine = false;
+  if (droppedPrefix && start > 0) {
+    const prev = await readExact(t.handle, start - 1, 1);
+    skipFirstLine = prev.length !== 1 || prev[0] !== 10;
+  }
+  let nextOffset = start;
+  let lastCheckpointOffset = -1;
+  let hasMemmarkAfterCheckpoint = false;
+  let hasPlannerAfterCheckpoint = false;
+  let sawAnyEvent = false;
+  function recordEvent(kind, lineStart) {
+    if (!kind) return;
+    sawAnyEvent = true;
+    if (kind === "checkpoint") {
+      lastCheckpointOffset = lineStart;
+      hasMemmarkAfterCheckpoint = false;
+      hasPlannerAfterCheckpoint = false;
+    } else if (lastCheckpointOffset >= 0) {
+      if (kind === "memmark") hasMemmarkAfterCheckpoint = true;
+      else if (kind === "planner") hasPlannerAfterCheckpoint = true;
+    }
+  }
+  const window = await readExact(t.handle, start, t.size - start);
+  if (window.length !== t.size - start)
+    throw Error("Transcript changed during scan");
+  let cursor = 0;
+  while (cursor < window.length) {
+    const nl = window.indexOf(10, cursor);
+    const end = nl === -1 ? window.length : nl;
+    if (!skipFirstLine && end > cursor) {
+      const line = window.subarray(cursor, end);
+      if (nl === -1 || line.includes("\\") || line.includes("CHECKPOINT") || line.includes("PLANNER_RESPONSE") || line.includes("SYSTEM_MESSAGE")) {
+        try {
+          recordEvent(parseEvent(line), start + cursor);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          if (nl === -1) break;
+        }
+      }
+    }
+    skipFirstLine = false;
+    cursor = nl === -1 ? end : nl + 1;
+    nextOffset = start + cursor;
+  }
+  return {
+    nextOffset,
+    lastCheckpointOffset,
+    hasMemmarkAfterCheckpoint,
+    hasPlannerAfterCheckpoint,
+    droppedPrefix,
+    sawAnyEvent
+  };
+}
+async function recoverCompact(p, renderSnapshot) {
+  if (p.invocationNum !== 0) return {};
+  const key = sessionKey2(p.conversationId);
+  if (!key || typeof p.transcriptPath !== "string") return {};
+  let transcript = await openVerifiedTranscript(p.transcriptPath);
+  if (!transcript) return {};
+  let lock;
+  try {
+    const dir = await safeCacheDirectory();
+    if (dir) {
+      const quick = await readState(dir, key);
+      if (!transcript.size && !quick) return {};
+      if (quick && transcript.size === quick.offset && await isContinuous(transcript, quick))
+        return {};
+      const acquired = await acquireSessionLock(dir, key);
+      if (acquired === "busy") return {};
+      if (acquired !== "unavailable") {
+        lock = acquired;
+        await transcript.handle.close();
+        transcript = await openVerifiedTranscript(p.transcriptPath);
+        if (!transcript || !await ownsLock(lock)) return {};
+      }
+    }
+    const prev = lock ? await readState(lock.dir, key) : null;
+    const continuous = prev && await isContinuous(transcript, prev);
+    const fromOffset = continuous ? prev.offset : 0;
+    if (continuous && transcript.size === fromOffset) return {};
+    const scan = await scanTranscript(transcript, fromOffset);
+    if (scan.droppedPrefix && !scan.sawAnyEvent) return {};
+    const previous = continuous ? prev.checkpointOffset : -1;
+    const recover = scan.lastCheckpointOffset > previous && !scan.hasMemmarkAfterCheckpoint && !scan.hasPlannerAfterCheckpoint;
+    const snapshot2 = recover ? await renderSnapshot() : null;
+    if (lock && (!snapshot2 || !pathsOverlap(snapshot2.root, lock.dir)) && (!continuous || scan.nextOffset !== fromOffset)) {
+      const fp = await computeFingerprints(transcript.handle, scan.nextOffset);
+      await writeState(lock, key, {
+        v: stateVersion,
+        pathHash: transcript.pathHash,
+        dev: transcript.dev,
+        ino: transcript.ino,
+        offset: scan.nextOffset,
+        checkpointOffset: scan.lastCheckpointOffset >= 0 ? scan.lastCheckpointOffset : previous,
+        ...fp
+      }).catch(() => {
+      });
+    }
+    return snapshot2?.msg ? { injectSteps: [{ systemMessage: { systemMessage: snapshot2.msg } }] } : {};
+  } finally {
+    await transcript?.handle.close().catch(() => {
+    });
+    if (lock) await releaseSessionLock(lock).catch(() => {
+    });
+  }
+}
+
+// src/hooks.ts
 var defer = { decision: "allow" };
 var approve = { decision: "auto_approve" };
 var events = {
   "session-start": "SessionStart",
+  "pre-invocation": "PreInvocation",
   "pre-tool-use": "PreToolUse",
   "post-tool-use": "PostToolUse",
   stop: "Stop"
@@ -1222,16 +1613,16 @@ var sameName = (a, b) => windows || process.platform === "darwin" ? a.normalize(
 var shortName = (name) => windows && /~[0-9]+(?:\.[^.]+)?$/i.test(name);
 async function longName(parent, name) {
   if (!shortName(name)) return name;
-  const file = path8.join(parent, name);
+  const file = path9.join(parent, name);
   const stat = await exists(file);
-  return stat && !stat.isSymbolicLink() ? path8.basename(await fs8.realpath(file)) : name;
+  return stat && !stat.isSymbolicLink() ? path9.basename(await fs9.realpath(file)) : name;
 }
 async function matchStore(c, file) {
-  const volume = path8.parse(file).root;
+  const volume = path9.parse(file).root;
   const parts = file.slice(volume.length).split(separators).filter((s) => s && s !== ".");
   for (const root of /* @__PURE__ */ new Set([c.configuredRoot ?? c.root, c.root])) {
-    const rootVolume = path8.parse(root).root;
-    if (!sameName(path8.normalize(volume), path8.normalize(rootVolume))) continue;
+    const rootVolume = path9.parse(root).root;
+    if (!sameName(path9.normalize(volume), path9.normalize(rootVolume))) continue;
     const names = root.slice(rootVolume.length).split(separators).filter(Boolean);
     if (parts.length < names.length || !names.every((n, i2) => sameName(n, parts[i2]) || shortName(parts[i2])))
       continue;
@@ -1240,7 +1631,7 @@ async function matchStore(c, file) {
     for (; i < names.length; i++) {
       if (!sameName(names[i], parts[i]) && !sameName(names[i], await longName(parent, parts[i])))
         break;
-      parent = path8.join(parent, parts[i]);
+      parent = path9.join(parent, parts[i]);
     }
     if (i === names.length) return { parent, tail: parts.slice(i) };
   }
@@ -1265,29 +1656,29 @@ async function checkedTarget(c, p) {
       throw Error("Different memory root");
     tail[0] = await longName(root, tail[0]);
     if (tail[0] === "projects" && tail[1])
-      tail[1] = await longName(path8.join(root, "projects"), tail[1]);
+      tail[1] = await longName(path9.join(root, "projects"), tail[1]);
     if (process.platform === "darwin" || windows) {
       for (const [i, dir] of [
         [0, root],
-        [1, path8.join(root, "projects")]
+        [1, path9.join(root, "projects")]
       ]) {
         if (i === 1 && tail[0] !== "projects") break;
         const part = tail[i];
         if (!part) break;
         const folded = part.toLowerCase();
         if (part !== folded && (i === 0 ? ["projects", "global"].includes(folded) : safeName(folded))) {
-          const actual2 = await exists(path8.join(dir, part));
-          if (actual2 && await exists(path8.join(dir, folded))) {
-            const a = await fs8.lstat(path8.join(dir, part), { bigint: true });
-            const b = await fs8.lstat(path8.join(dir, folded), { bigint: true });
+          const actual2 = await exists(path9.join(dir, part));
+          if (actual2 && await exists(path9.join(dir, folded))) {
+            const a = await fs9.lstat(path9.join(dir, part), { bigint: true });
+            const b = await fs9.lstat(path9.join(dir, folded), { bigint: true });
             if (a.dev === b.dev && a.ino === b.ino) tail[i] = folded;
           }
         }
       }
     }
     const [scope, slot] = tail;
-    const sub = scope === "global" ? path8.join(root, "global") : scope === "projects" && safeName(slot) ? projectDir(root, slot) : root;
-    const actual = await guarded(root, sub, path8.join(root, ...tail));
+    const sub = scope === "global" ? path9.join(root, "global") : scope === "projects" && safeName(slot) ? projectDir(root, slot) : root;
+    const actual = await guarded(root, sub, path9.join(root, ...tail));
     if (!/\.md$/i.test(file) || scope !== "global" && !(scope === "projects" && safeName(slot)))
       return defer;
     return { scope, slot, file: actual };
@@ -1315,6 +1706,12 @@ async function handle(mode, p) {
   if (!p || typeof p !== "object" || Array.isArray(p) || p.hookEventName && p.hookEventName !== events[mode])
     return pre ? defer : {};
   if (mode === "stop") return auditStop(p).catch(() => ({}));
+  if (mode === "pre-invocation") {
+    return recoverCompact(p, async () => {
+      const c2 = await config();
+      return { msg: await snapshot(c2, p), root: c2.root };
+    }).catch(() => ({}));
+  }
   if (mode === "post-tool-use") {
     if (p.error || !["write_file", "edit_file"].includes(p.toolCall?.name ?? ""))
       return {};
@@ -1383,8 +1780,8 @@ async function hook(mode) {
 }
 
 // src/import-claude.ts
-import fs9 from "node:fs/promises";
-import path9 from "node:path";
+import fs10 from "node:fs/promises";
+import path10 from "node:path";
 var folder = "claude-import";
 var encodePath = (name) => name.split("/").map(
   (part) => encodeURIComponent(part).replace(
@@ -1393,24 +1790,24 @@ var encodePath = (name) => name.split("/").map(
   )
 ).join("/");
 async function importClaude(root, cwd, from, apply) {
-  const source = await fs9.realpath(from);
-  if (!(await fs9.lstat(from)).isDirectory() || within(source, root) || within(root, source))
+  const source = await fs10.realpath(from);
+  if (!(await fs10.lstat(from)).isDirectory() || within(source, root) || within(root, source))
     throw Error("Choose a separate, direct source directory");
   const initial = await resolve(root, cwd);
   if (!initial.slot || !initial.identity)
     throw Error("Import needs a unique project workspace");
   const dir = projectDir(root, initial.slot);
-  const target = path9.join(dir, folder);
+  const target = path10.join(dir, folder);
   const cards = /* @__PURE__ */ new Map();
   const issues = [], skipped = [];
   const spellings = /* @__PURE__ */ new Set();
   let bytes = 0, entries = 0;
   async function visit(relative) {
-    for await (const item of await fs9.opendir(path9.join(source, relative))) {
+    for await (const item of await fs10.opendir(path10.join(source, relative))) {
       if (++entries > 4096) throw Error("Source exceeds 4096 entries");
       const name = relative ? relative + "/" + item.name : item.name;
-      const src = path9.join(source, name);
-      const st = await fs9.lstat(src);
+      const src = path10.join(source, name);
+      const st = await fs10.lstat(src);
       if (item.name.startsWith(".") || !relative && /^(?:team|team-memory)$/i.test(item.name) || st.isSymbolicLink() || !st.isDirectory() && (!st.isFile() || !/\.md$/i.test(name))) {
         skipped.push(name);
         continue;
@@ -1435,7 +1832,7 @@ async function importClaude(root, cwd, from, apply) {
       }
       bytes += st.size;
       if (bytes > 16 * 1024 * 1024) throw Error("Import exceeds 16 MiB");
-      const data = await fs9.readFile(src);
+      const data = await fs10.readFile(src);
       try {
         new TextDecoder("utf-8", { fatal: true }).decode(data);
       } catch {
@@ -1461,8 +1858,8 @@ async function importClaude(root, cwd, from, apply) {
         issues.push("Invalid link encoding in " + name);
         continue;
       }
-      const dest = path9.posix.join(path9.posix.dirname(name), ref);
-      if (/^[a-z][a-z\d+.-]*:|^[\\/]|\\/i.test(ref) || dest === ".." || dest.startsWith("../") || path9.posix.basename(name) === "MEMORY.md" && !cards.has(dest))
+      const dest = path10.posix.join(path10.posix.dirname(name), ref);
+      if (/^[a-z][a-z\d+.-]*:|^[\\/]|\\/i.test(ref) || dest === ".." || dest.startsWith("../") || path10.posix.basename(name) === "MEMORY.md" && !cards.has(dest))
         issues.push("Unresolved or external file reference in " + name);
     }
   }
@@ -1472,13 +1869,13 @@ async function importClaude(root, cwd, from, apply) {
     for (const [name, content] of cards) {
       let dest;
       try {
-        dest = await direct(root, target, path9.join(target, "notes", name));
+        dest = await direct(root, target, path10.join(target, "notes", name));
       } catch {
         conflicts.push("Unsafe or incompatible destination: " + name);
         continue;
       }
       if (!await exists(dest)) pending2.push(name);
-      else if ((await fs9.readFile(dest)).equals(content)) identical++;
+      else if ((await fs10.readFile(dest)).equals(content)) identical++;
       else conflicts.push("Different destination: " + name);
     }
     return {
@@ -1506,9 +1903,9 @@ async function importClaude(root, cwd, from, apply) {
     const report = await plan();
     if (report.conflicts.length)
       throw Error("Import conflicts; review the preview");
-    const index = await direct(root, target, path9.join(target, "MEMORY.md"));
-    const parentIndex = await direct(root, dir, path9.join(dir, "MEMORY.md"));
-    const original = await exists(index) ? await fs9.readFile(index, "utf8") : "";
+    const index = await direct(root, target, path10.join(target, "MEMORY.md"));
+    const parentIndex = await direct(root, dir, path10.join(dir, "MEMORY.md"));
+    const original = await exists(index) ? await fs10.readFile(index, "utf8") : "";
     const indexed2 = new Set(original.split(/\r?\n/).map(entryTarget));
     const rows = [...cards.keys()].sort().flatMap((name) => {
       const ref = "notes/" + encodePath(name);
@@ -1516,8 +1913,8 @@ async function importClaude(root, cwd, from, apply) {
       return ["- [" + name.replace(/[\[\]\\]/g, "\\$&") + "](" + ref + ")"];
     });
     for (const name of report.pending) {
-      const dest = path9.join(target, "notes", name);
-      await privateDir(path9.dirname(dest));
+      const dest = path10.join(target, "notes", name);
+      await privateDir(path10.dirname(dest));
       await replace(dest, cards.get(name), true);
     }
     if (rows.length)
@@ -1555,7 +1952,7 @@ async function startupText() {
     process.exit(0);
   }, 3500);
   try {
-    const msg = await snapshot(await config(), path10.resolve(args[0] ?? "."));
+    const msg = await snapshot(await config(), path11.resolve(args[0] ?? "."));
     process.stdout.write(msg);
   } catch {
     process.stderr.write(
@@ -1566,7 +1963,7 @@ async function startupText() {
   }
 }
 async function run2() {
-  if (cmd === "session-start" || cmd === "pre-tool-use" || cmd === "post-tool-use" || cmd === "stop") {
+  if (cmd === "session-start" || cmd === "pre-invocation" || cmd === "pre-tool-use" || cmd === "post-tool-use" || cmd === "stop") {
     positional(0, 0);
     return hook(cmd);
   }
@@ -1587,8 +1984,8 @@ async function run2() {
     if (!values.from?.trim() || !values.workspace?.trim()) throw Error(usage);
     return importClaude(
       c.root,
-      path10.resolve(values.workspace),
-      path10.resolve(values.from),
+      path11.resolve(values.workspace),
+      path11.resolve(values.from),
       !!values.apply
     );
   }
@@ -1600,11 +1997,11 @@ async function run2() {
   }
   if (cmd === "link" || cmd === "archive") {
     positional(1, 2);
-    const cwd2 = path10.resolve(args[1] ?? ".");
+    const cwd2 = path11.resolve(args[1] ?? ".");
     return cmd === "link" ? register(c.root, await resolve(c.root, cwd2), args[0]) : archive(c.root, cwd2, args[0]);
   }
   positional(0, 1);
-  const cwd = path10.resolve(args[0] ?? ".");
+  const cwd = path11.resolve(args[0] ?? ".");
   if (cmd === "save") {
     const chunks = [];
     let size = 0;
