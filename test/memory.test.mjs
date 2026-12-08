@@ -1456,19 +1456,31 @@ test("PreInvocation enforces strict invocationNum === 0 with zero FS access on n
     ),
   );
 
-  // Preload that fails on ANY fs.promises call (for non-zero invocationNum).
+  // Preload that fails on any business fs.promises call (allowing Node 20's ESM loader to read the CLI bundle).
   const noFsProbe = path.join(f.base, "no-fs.cjs");
   await data(
     noFsProbe,
     [
-      "const fsp = require('node:fs/promises');",
+      "const fsp = require('node:fs/promises'), path = require('node:path'), { fileURLToPath } = require('node:url');",
+      "const repo = path.resolve(process.env.AGY_PROBE_REPO).toLowerCase();",
       "for (const k of ['lstat','stat','open','realpath','readdir','mkdir','readFile','writeFile']) {",
-      "  fsp[k] = () => process.exit(93);",
+      "  const orig = fsp[k];",
+      "  fsp[k] = (file, ...args) => {",
+      "    const raw = file instanceof URL ? fileURLToPath(file) : Buffer.isBuffer(file) ? file.toString('utf8') : String(file);",
+      "    const p = path.resolve(raw).toLowerCase();",
+      "    if ((k === 'readFile' || k === 'stat' || k === 'realpath' || k === 'lstat' || k === 'open') && (p === repo || p.startsWith(repo + path.sep))) {",
+      "      return orig(file, ...args);",
+      "    }",
+      "    process.exit(93);",
+      "  };",
       "}",
     ].join("\n"),
   );
   const noFsOpts = {
-    env: { NODE_OPTIONS: '--require "' + noFsProbe.replaceAll("\\", "/") + '"' },
+    env: {
+      AGY_PROBE_REPO: path.dirname(path.dirname(cli)),
+      NODE_OPTIONS: '--require "' + noFsProbe.replaceAll("\\", "/") + '"',
+    },
   };
   for (const badInv of [1, -1, "0", "1", null, undefined]) {
     assert.deepEqual(await pre({ invocationNum: badInv }, noFsOpts), {});
