@@ -12,10 +12,26 @@ const files = [
   "dist/cli.mjs",
   "rules/AGENTS.md",
   "skills/memory/SKILL.md",
+  "INSTALL.md",
   "README.md",
   "README.zh-CN.md",
   "LICENSE",
 ];
+const addedIn = {
+  "INSTALL.md": "0.1.1",
+};
+function beforeVersion(installed, min) {
+  if (typeof installed !== "string") return true;
+  const parse = (v) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v.trim());
+    return m ? m.slice(1).map(Number) : null;
+  };
+  const a = parse(installed),
+    b = parse(min);
+  if (!a || !b) return true;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
+  return false;
+}
 const directories = [
   ...new Set(
     files.flatMap((file) => {
@@ -106,23 +122,41 @@ async function install() {
   const lock = path.join(plugins, "." + name + ".install-lock");
   await fs.mkdir(lock, { mode: 0o700 });
   try {
+    let ownedFiles = files;
     const existing = await directory(target);
     if (existing) {
       const manifest = path.join(target, "plugin.json");
       const owned = await regular(manifest);
       if (!owned && uninstall) return;
-      if (
-        !owned ||
-        JSON.parse(await fs.readFile(manifest, "utf8")).name !== name
-      )
+      const installed = owned
+        ? JSON.parse(await fs.readFile(manifest, "utf8"))
+        : null;
+      if (!installed || installed.name !== name)
         throw Error("Destination belongs to another installation");
+      ownedFiles = files.filter(
+        (f) => !addedIn[f] || !beforeVersion(installed.version, addedIn[f]),
+      );
       for (const dir of directories) await directory(path.join(target, dir));
-      for (const f of files) await regular(path.join(target, f));
+      for (const f of ownedFiles) await regular(path.join(target, f));
+      if (!uninstall) {
+        for (const f of files) {
+          if (ownedFiles.includes(f)) continue;
+          const dest = path.join(target, f);
+          if (!(await stat(dest))) continue;
+          if (
+            !(await regular(dest)) ||
+            !(await fs.readFile(dest)).equals(
+              await fs.readFile(path.join(source, f)),
+            )
+          )
+            throw Error("Pre-existing file blocks upgrade: " + f);
+        }
+      }
     }
     if (uninstall) {
       if (!existing) return;
       // Keep the identity file until all other owned files have been removed.
-      for (const f of [...files.slice(1), files[0]])
+      for (const f of [...ownedFiles.slice(1), ownedFiles[0]])
         await fs.rm(path.join(target, f), { force: true });
       for (const dir of [...directories].reverse().concat("")) {
         const location = path.join(target, dir);

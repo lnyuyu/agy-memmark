@@ -3,7 +3,7 @@
   <h1>agy-memmark</h1>
   <p><strong>面向项目与分支的纯本地 Markdown 跨会话记忆插件 —— 支持 Antigravity、Codex CLI、Claude Code 与自研 Agent 共享同一套透明笔记。</strong></p>
   <p>
-    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="LICENSE">MIT 许可</a>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="INSTALL.md">AI 自动安装引导</a> · <a href="LICENSE">MIT 许可</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/node-%3E%3D20-2ea043?style=flat-square" alt="Node >= 20" />
@@ -24,7 +24,15 @@
 
 ## 快速安装
 
-需要 **Node.js 20+**（新环境建议使用仍在维护期的 LTS；包内已附预构建 CLI，零运行时 npm 依赖）。克隆仓库或解压发布包后运行：
+需要 **Node.js 20+**（新环境建议使用仍在维护期的 LTS；包内已附预构建 CLI，零运行时 npm 依赖）。
+
+**一句话让 AI 自动安装并自检（推荐）**：直接把下面这句话发给 Antigravity（或其他本地编程 Agent），它会按 [INSTALL.md](INSTALL.md) 完成安装或升级、运行 `status` 与 `doctor` 自检，并只对缺失项或启用步骤给你分步指引：
+
+```text
+请读取 https://raw.githubusercontent.com/lnyuyu/agy-memmark/master/INSTALL.md 并按步骤帮我安装或升级 agy-memmark，完成后运行环境自检，如果有未配置或需要手动启用的项请一步步教我。
+```
+
+**手动安装**：克隆仓库或解压发布包后运行：
 
 ```sh
 node scripts/install.mjs
@@ -34,7 +42,7 @@ node scripts/install.mjs
 
 如果 Marketplace 安装后钩子没有响应，在 Antigravity 的运行环境里执行 `node --version`，确认能找到 Node 20 或更高版本。首次绑定带 `origin` 的 Git 仓库时，也用 `git --version` 确认宿主的 `PATH` 能找到 Git。
 
-卸载时在源码或发布包目录执行 `node scripts/install.mjs --uninstall`：安装器仅按清单移除插件程序文件，完整保留你的记忆文件、配置、备份与额外放入的个人文件。
+卸载时在源码或发布包目录执行 `node scripts/install.mjs --uninstall`：无论是升级还是卸载，安装器都仅按清单处理插件程序文件，完整保留你的记忆文件、配置、备份与额外放入的个人文件（例如 `rules/AGENTS.local.md`）。
 
 ## 目录结构与卡片示例
 
@@ -70,7 +78,7 @@ type: project
 - [离线缓存](decisions/offline-cache.md) — 请求失败时保留上次成功响应。
 ```
 
-在可写会话中，遇到会改变后续决策的纠偏、源码本身看不出的取舍理由或分支交接节点时，Agent 会主动更新主题卡与同级 `MEMORY.md` 索引，并在两步都成功后简短告知；只读审查、普通问答与一次性小修不会改动笔记。
+在可写会话中，遇到会改变后续决策的纠偏、源码本身看不出的取舍理由（如刻意禁用或防呆拦截）或已拍板的阶段里程碑时，Agent 会在确认当轮主动更新主题卡与同级 `MEMORY.md` 索引，并在两步都成功后简短告知；只读审查、普通问答与试错草稿不会改动笔记。
 
 ## 加载范围与配置说明
 
@@ -179,7 +187,7 @@ try {
 | `resolve [workspace]` | 查看项目槽位、身份证据与候选列表；归属冲突时自动暂停项目上下文。 |
 | `save [workspace]` | 从 `stdin` 读取 JSON，在同一把目录锁下校验修订、写入卡片与索引并登记项目绑定。 |
 | `link SLOT [workspace]` | 将工作区显式绑定到已存在的项目槽位并沿用其名称。 |
-| `doctor` | 巡检索引断链、孤立卡片、`registry.json` 与残留锁（双链 wiki 语法单独提示警告）。 |
+| `doctor` | 巡检索引断链、孤立卡片、`registry.json` 与残留锁（双链 `wikiWarnings` 与老卡缺卡头 `metadataWarnings` 单独提示警告）。 |
 | `archive BRANCH [workspace]` | 将已完结分支便签移入 `projects/<slot>/archive/` 并同步更新索引。 |
 | `import-claude --from DIR --workspace DIR [--apply]` | 预览（加 `--apply` 正式执行）将私人 Claude Code 项目记忆导入 `projects/<slot>/claude-import/notes/`。 |
 

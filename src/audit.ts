@@ -28,7 +28,7 @@ export type StopPayload = {
   error?: unknown;
 };
 
-function topicScope(card: string) {
+export function topicScope(card: string) {
   const parts = card.split("/");
   if (parts.some(p => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
     return;
@@ -121,7 +121,7 @@ async function takeCards(id: unknown) {
 }
 
 const fields = ["name", "description", "type"];
-function missingMetadata(text: string, more: boolean) {
+export function missingMetadata(text: string, more: boolean) {
   if (!/^---[ \t]*(?:\r?\n|$)/.test(text))
     return ["YAML frontmatter (name, description, type)"];
   const header = leadingFrontmatter.exec(text);

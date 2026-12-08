@@ -3,7 +3,7 @@
   <h1>agy-memmark</h1>
   <p><strong>Local Markdown memory for projects and branches — shared across Antigravity, Codex CLI, Claude Code, and custom agents.</strong></p>
   <p>
-    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="LICENSE">MIT License</a>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="INSTALL.md">AI Install Guide</a> · <a href="LICENSE">MIT License</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/node-%3E%3D20-2ea043?style=flat-square" alt="Node >= 20" />
@@ -24,7 +24,15 @@
 
 ## Quick Start
 
-Requires **Node.js 20+** (use an active LTS for new setups; zero runtime npm dependencies). From a clone or extracted release, run:
+Requires **Node.js 20+** (use an active LTS for new setups; zero runtime npm dependencies).
+
+**Agent-guided install (recommended)**: send this one line to Antigravity (or another coding agent) to install or upgrade **agy-memmark**, run `status` and `doctor`, and guide you through any missing steps:
+
+```text
+Read https://raw.githubusercontent.com/lnyuyu/agy-memmark/master/INSTALL.md and follow it to install or upgrade agy-memmark, then run the self-checks and guide me through any remaining steps.
+```
+
+**Manual install**: from a clone or extracted release, run:
 
 ```sh
 node scripts/install.mjs
@@ -34,7 +42,7 @@ Then enable **agy-memmark** in Antigravity's installed plugins and start a new c
 
 If Marketplace hooks appear inactive, check that `node --version` reports Node 20+ in Antigravity's environment. For the first binding of a Git project with an `origin`, check `git --version` on the host's `PATH` too.
 
-To uninstall, run `node scripts/install.mjs --uninstall` from the distribution. The installer removes only its listed plugin files and preserves your notes, configuration, backups, and any user-added files.
+To uninstall, run `node scripts/install.mjs --uninstall` from the distribution. Both upgrades and uninstalls touch only the installer's listed plugin files and preserve your notes, configuration, backups, and user-added files (such as `rules/AGENTS.local.md`).
 
 ## Notebook Layout & Card Format
 
@@ -70,7 +78,7 @@ Applies to sync endpoints under `src/sync/`.
 - [Offline cache](decisions/offline-cache.md) — Retain the last response on failure.
 ```
 
-In a writable session, an agent updates or creates a card and its `MEMORY.md` line when a correction, non-obvious rationale, or branch milestone will change future work, then briefly notes what was saved. Read-only reviews and routine edits leave the store untouched.
+In a writable session, an agent updates or creates a card and its `MEMORY.md` line when a correction, non-obvious rationale (such as a deliberate disable or guardrail), or settled milestone will change future work, then briefly notes what was saved. Read-only reviews, routine edits, and in-progress drafts leave the store untouched.
 
 ## What Gets Loaded & Configured
 
@@ -179,7 +187,7 @@ All subcommands run via `node dist/cli.mjs <command>`:
 | `resolve [workspace]` | Identity evidence, candidate slots, and resolved slot (conflicts suppress project context). |
 | `save [workspace]` | Read a JSON payload from `stdin`, verify `expected` revision, write card + index, and bind project identity under the store lock. |
 | `link SLOT [workspace]` | Explicitly bind a workspace to an existing materialized slot, keeping its slot name. |
-| `doctor` | Verify local index links, orphaned cards, `registry.json`, and lock state (wiki-link warnings are advisory). |
+| `doctor` | Verify local index links, orphaned cards, `registry.json`, and lock state (advisory `wikiWarnings` and topic-card `metadataWarnings`). |
 | `archive BRANCH [workspace]` | Move a finished branch note into `projects/<slot>/archive/` and update indexes. |
 | `import-claude --from DIR --workspace DIR [--apply]` | Preview (or `--apply`) importing private Claude Code Markdown notes into `projects/<slot>/claude-import/notes/`. |
 

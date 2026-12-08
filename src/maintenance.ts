@@ -11,14 +11,17 @@ import {
 import { locked, replace, resolve, readRegistry } from "./registry.js";
 import { branchFile } from "./identity.js";
 import { entryTarget } from "./save.js";
+import { missingMetadata, topicScope } from "./audit.js";
 
 const indexLink = /(\[(?:\\.|[^\]\\\n])+\]\()(<[^>\n]+>|[^)\n]+)\)/g;
 const linkPath = (href: string) => href.replace(/^<|>$/g, "").split("#")[0];
 
 export async function doctor(root: string) {
   const files = new Map<string, string>(),
+    truncated = new Set<string>(),
     errors: string[] = [],
-    wiki: string[] = [];
+    wiki: string[] = [],
+    metadata: string[] = [];
   const edges = new Map<string, string[]>(),
     roots = new Set<string>(),
     stems = new Map<string, number>();
@@ -36,7 +39,10 @@ export async function doctor(root: string) {
       else if (entry.isFile() && /\.md$/i.test(f)) {
         await guarded(root, sub, f);
         const data = await small(f, 2 * 1024 * 1024);
-        if (data.more) errors.push("File exceeds doctor limit: " + f);
+        if (data.more) {
+          errors.push("File exceeds doctor limit: " + f);
+          truncated.add(f);
+        }
         files.set(f, data.text);
         const stem = path.basename(f, ".md");
         stems.set(stem, (stems.get(stem) ?? 0) + 1);
@@ -101,6 +107,11 @@ export async function doctor(root: string) {
         }
       }
     }
+    const rel = path.relative(root, f).split(path.sep).join("/");
+    if (topicScope(rel)) {
+      const missing = missingMetadata(body, truncated.has(f));
+      if (missing.length) metadata.push(rel + " — " + missing.join(", "));
+    }
     for (const m of body.matchAll(/\[\[([^\]\n]+)\]\]/g)) {
       const ref = m[1].split(/[|#]/)[0];
       if (!ref) continue;
@@ -127,6 +138,7 @@ export async function doctor(root: string) {
     errors,
     orphans,
     wikiWarnings: wiki.sort(),
+    metadataWarnings: metadata.sort(),
   };
 }
 

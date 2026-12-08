@@ -91,15 +91,67 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
     assert.deepEqual(JSON.parse(r.stdout), expect);
   }
   assert.deepEqual(await fs.readdir(store), []);
-  for (const file of ["LICENSE", "README.zh-CN.md", "dist/cli.mjs"])
+  for (const file of ["LICENSE", "INSTALL.md", "README.md", "README.zh-CN.md", "dist/cli.mjs"])
     await fs.access(path.join(target, file));
+  await assertLocalDocLinks(target, ["README.md", "README.zh-CN.md", "INSTALL.md"]);
   env.AGY_MEMMARK_ROOT = target;
   assert.notEqual(run("--uninstall").status, 0);
   env.AGY_MEMMARK_ROOT = store;
+  const localRule = path.join(target, "rules", "AGENTS.local.md");
+  await fs.writeFile(localRule, "local override\n");
   await fs.writeFile(path.join(target, "personal.txt"), "keep");
+  ok();
+  assert.equal(await fs.readFile(localRule, "utf8"), "local override\n");
   ok("--uninstall");
-  assert.deepEqual(await fs.readdir(target), ["personal.txt"]);
+  assert.deepEqual(
+    (await fs.readdir(target)).sort(),
+    ["personal.txt", "rules"],
+  );
+  assert.equal(await fs.readFile(localRule, "utf8"), "local override\n");
   ok("--uninstall");
+  await fs.rm(target, { recursive: true, force: true });
+
+  await t.test("protects pre-existing INSTALL.md on 0.1.0 upgrades and uninstalls", async () => {
+    ok();
+    const manifestPath = path.join(target, "plugin.json");
+    const oldManifest = {
+      ...JSON.parse(await fs.readFile(manifestPath, "utf8")),
+      version: "0.1.0",
+    };
+    await fs.writeFile(manifestPath, JSON.stringify(oldManifest, null, 2) + "\n");
+    const customInstall = path.join(target, "INSTALL.md");
+    await fs.writeFile(customInstall, "my personal install notes\n");
+
+    const blocked = run();
+    assert.notEqual(blocked.status, 0);
+    assert.match(blocked.stderr, /Pre-existing file blocks upgrade: INSTALL\.md/);
+    await fs.writeFile(
+      manifestPath,
+      JSON.stringify({ ...oldManifest, version: "0.1.1-rc.1" }, null, 2) + "\n",
+    );
+    assert.notEqual(run().status, 0);
+    assert.equal(
+      await fs.readFile(customInstall, "utf8"),
+      "my personal install notes\n",
+    );
+
+    ok("--uninstall");
+    assert.deepEqual(await fs.readdir(target), ["INSTALL.md"]);
+    assert.equal(
+      await fs.readFile(customInstall, "utf8"),
+      "my personal install notes\n",
+    );
+    await fs.rm(target, { recursive: true, force: true });
+
+    // Clean 0.1.0 installation (without personal INSTALL.md) upgrades and uninstalls cleanly.
+    ok();
+    await fs.writeFile(manifestPath, JSON.stringify(oldManifest, null, 2) + "\n");
+    await fs.rm(customInstall);
+    ok();
+    await fs.access(customInstall);
+    ok("--uninstall");
+    await assert.rejects(fs.access(target));
+  });
   assert.equal(
     await fs.readFile(path.join(legacy, "plugin.json"), "utf8"),
     "some other plugin",
@@ -112,4 +164,84 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
     await fs.readFile(path.join(cache, "config.json"), "utf8"),
     bomConfig,
   );
+});
+
+async function assertLocalDocLinks(rootDir, docFiles) {
+  const mdLink = /\[[^\]\n]+\]\(([^)\n]+)\)/g;
+  const hrefAttr = /href="([^"]+)"/g;
+  for (const name of docFiles) {
+    const content = await fs.readFile(path.join(rootDir, name), "utf8");
+    const stripped = content.replace(/```[\s\S]*?```/g, "");
+    for (const re of [mdLink, hrefAttr]) {
+      for (const m of stripped.matchAll(re)) {
+        const raw = m[1].trim().split("#")[0];
+        if (!raw || /^https?:\/\//i.test(raw)) continue;
+        const resolved = path.resolve(rootDir, raw);
+        assert.ok(
+          resolved.startsWith(rootDir),
+          `${name} link escapes root: ${raw}`,
+        );
+        await fs.access(resolved);
+      }
+    }
+  }
+}
+
+function tableCommands(markdown) {
+  const found = [];
+  for (const m of markdown.matchAll(/^\|\s*`([a-z-]+)(?:\s[^`]*)?`\s*\|/gm))
+    found.push(m[1]);
+  return found;
+}
+
+test("distribution manifests, versions, CLI commands, and doc links stay aligned", async () => {
+  const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+  const pkg = JSON.parse(
+    await fs.readFile(path.join(repoRoot, "package.json"), "utf8"),
+  );
+  const plugin = JSON.parse(
+    await fs.readFile(path.join(repoRoot, "plugin.json"), "utf8"),
+  );
+  const lock = JSON.parse(
+    await fs.readFile(path.join(repoRoot, "package-lock.json"), "utf8"),
+  );
+  assert.equal(pkg.name, plugin.name);
+  assert.equal(pkg.version, plugin.version);
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages?.[""]?.version, pkg.version);
+
+  for (const rel of pkg.files) {
+    await fs.access(path.join(repoRoot, rel));
+  }
+
+  const readmeEn = await fs.readFile(path.join(repoRoot, "README.md"), "utf8");
+  const readmeZh = await fs.readFile(
+    path.join(repoRoot, "README.zh-CN.md"),
+    "utf8",
+  );
+  const skill = await fs.readFile(
+    path.join(repoRoot, "skills/memory/SKILL.md"),
+    "utf8",
+  );
+
+  const expectedCliTable = [
+    "status",
+    "resolve",
+    "save",
+    "link",
+    "doctor",
+    "archive",
+    "import-claude",
+  ];
+  assert.deepEqual(tableCommands(readmeEn), expectedCliTable);
+  assert.deepEqual(tableCommands(readmeZh), expectedCliTable);
+  assert.match(readmeEn, /dist\/cli\.mjs snapshot\b/);
+  assert.match(readmeZh, /dist\/cli\.mjs snapshot\b/);
+  assert.deepEqual(tableCommands(skill), ["status", "save", "doctor", "link"]);
+
+  await assertLocalDocLinks(repoRoot, [
+    "README.md",
+    "README.zh-CN.md",
+    "INSTALL.md",
+  ]);
 });

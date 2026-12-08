@@ -1329,3 +1329,52 @@ test("read-only store remains usable and explicit imports never follow source li
     if (process.platform !== "win32") await fs.chmod(f.root, 0o700);
   }
 });
+
+test("doctor reports topic-card metadataWarnings without breaking ok and skips non-topic scopes", async (t) => {
+  const f = await fixture(t);
+  await data(
+    path.join(f.root, "global/valid.md"),
+    "---\nname: valid\ndescription: complete card\ntype: user\n---\nBody.\n",
+  );
+  await data(path.join(f.root, "global/no-header.md"), "Legacy card without YAML.\n");
+  await data(
+    path.join(f.root, "global/partial.md"),
+    "---\nname: partial\n---\nMissing description and type.\n",
+  );
+  await data(
+    path.join(f.root, "global/MEMORY.md"),
+    "- [v](valid.md)\n- [n](no-header.md)\n- [p](partial.md)\n",
+  );
+  await data(
+    path.join(f.root, "projects/demo/decisions/unclosed.md"),
+    "---\nname: unclosed\nno closing delimiter\n",
+  );
+  await data(path.join(f.root, "projects/demo/branches/feat.md"), "Branch note.\n");
+  await data(path.join(f.root, "projects/demo/branches/MEMORY.md"), "- [f](feat.md)\n");
+  await data(path.join(f.root, "projects/demo/archive/old.md"), "Archived note.\n");
+  await data(path.join(f.root, "projects/demo/archive/MEMORY.md"), "- [o](old.md)\n");
+  await data(path.join(f.root, "projects/demo/claude-import/notes/raw.md"), "Imported.\n");
+  await data(
+    path.join(f.root, "projects/demo/claude-import/MEMORY.md"),
+    "- [r](notes/raw.md)\n",
+  );
+  await data(
+    path.join(f.root, "projects/demo/MEMORY.md"),
+    [
+      "- [u](decisions/unclosed.md)",
+      "- [b](branches/MEMORY.md)",
+      "- [a](archive/MEMORY.md)",
+      "- [c](claude-import/MEMORY.md)",
+    ].join("\n") + "\n",
+  );
+
+  const report = await f.run(["doctor"]);
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(report.orphans, []);
+  assert.deepEqual(report.metadataWarnings, [
+    "global/no-header.md — YAML frontmatter (name, description, type)",
+    "global/partial.md — description, type",
+    "projects/demo/decisions/unclosed.md — closing YAML frontmatter delimiter",
+  ]);
+});
