@@ -208,7 +208,7 @@ node dist/cli.mjs search "offline cache" "/absolute/project" --limit 5
 
 Each match has a store-relative `path`, a one-based `line`, and up to 240 UTF-8 bytes of `snippet` around the match. Literal phrases rank first, followed by lines containing every query word in any order. A note with the words spread across lines gets one `acrossLines` hit at the first query word. Index entries are matched line by line. Matching ignores case and each group shows project results before global results. The default limit is 20, with a maximum of 50. `total` counts hits before the limit.
 
-Search includes the current branch note. An ambiguous workspace searches global memory only. Use `--include-archive` and `--include-claude-import` independently to include those directories. Search skips filesystem links and reads up to 512 KiB per Markdown file. A nonzero `partialFiles` counts files scanned only in part, and `unreadable` counts entries that could not be inspected.
+Only the `branches/`, `archive/` and `claude-import/` directories directly under `projects/<slot>/` have special roles. Search includes the current branch note. Use `--include-archive` and `--include-claude-import` independently to include the respective directory and its contents. An ambiguous workspace searches global memory only. Search skips filesystem links and reads up to 512 KiB per Markdown file. A nonzero `partialFiles` counts files scanned only in part, and `unreadable` counts entries that could not be inspected.
 
 ### Capacity warnings
 

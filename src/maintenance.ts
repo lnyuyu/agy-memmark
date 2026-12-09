@@ -47,7 +47,7 @@ export async function doctor(c: Config, cwd: string) {
         const data = await small(f, 2 * 1024 * 1024);
         if (data.more) errors.push("File exceeds doctor limit: " + f);
         const rel = storeRelative(root, f);
-        if (topicScope(rel)) {
+        if (await topicScope(root, rel)) {
           const missing = missingMetadata(data.text, data.more);
           if (missing.length) metadata.push(rel + " — " + missing.join(", "));
           const warning = largeCard(rel, data.text, entry.size, !data.more);

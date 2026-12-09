@@ -172,7 +172,20 @@ function projectDir(root, slot) {
 function storeRelative(root, file) {
   return path.relative(root, file).split(path.sep).join("/");
 }
-function topicScope(card) {
+async function specialProjectFolder(project, folder2) {
+  const name = folder2.toLowerCase();
+  if (name !== "branches" && name !== "archive" && name !== "claude-import") return;
+  if (folder2 === name) return name;
+  try {
+    const [actual, standard] = await Promise.all([folder2, name].map(
+      (part) => fs.lstat(path.join(project, part), { bigint: true })
+    ));
+    if (actual.isDirectory() && standard.isDirectory() && actual.dev === standard.dev && actual.ino === standard.ino) return name;
+  } catch (error) {
+    if (code(error) !== "ENOENT") throw error;
+  }
+}
+async function topicScope(root, card) {
   const parts = card.split("/");
   if (parts.some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
     return;
@@ -181,7 +194,7 @@ function topicScope(card) {
   const name = parts.at(-1);
   if (parts.length <= start || !/\.md$/i.test(name) || /^MEMORY\.md$/i.test(name))
     return;
-  if (parts.slice(start, -1).some((p) => /^(branches|archive|claude-import)$/i.test(p)))
+  if (start === 2 && await specialProjectFolder(projectDir(root, parts[1]), parts[2]))
     return;
   return parts.slice(0, start).join("/");
 }
@@ -906,7 +919,7 @@ async function save(c, cwd, input) {
     return { file, revision };
   });
   const rel = storeRelative(root, saved.file);
-  const cardWarning = topicScope(rel) && largeCard(rel, content, Buffer.byteLength(content));
+  const cardWarning = await topicScope(root, rel) && largeCard(rel, content, Buffer.byteLength(content));
   const warnings = await snapshotWarnings(c, cwd);
   return { ...saved, warnings: cardWarning ? [...warnings, cardWarning] : warnings };
 }
@@ -939,7 +952,7 @@ async function recordCard(id, root, file) {
   const key = sessionKey(id);
   if (!key) return;
   const card = storeRelative(root, file);
-  if (!topicScope(card)) return;
+  if (!await topicScope(root, card)) return;
   const dir = await cacheDirectory();
   if (within(root, dir) || within(dir, root)) return;
   await privateDir(dir);
@@ -1092,9 +1105,10 @@ async function auditStop(p) {
   const issues = [];
   const indexes = /* @__PURE__ */ new Map();
   for (const { root: recordedRoot, card } of cards) {
-    const sub = topicScope(card);
-    if (root !== recordedRoot || !sub) continue;
+    if (root !== recordedRoot) continue;
     try {
+      const sub = await topicScope(root, card);
+      if (!sub) continue;
       const scope = path6.join(root, sub);
       const file = await direct(root, scope, path6.join(root, card));
       const { text, more } = await small(file, 64 * 1024);
@@ -1137,7 +1151,7 @@ async function doctor(c, cwd) {
         const data = await small(f, 2 * 1024 * 1024);
         if (data.more) errors.push("File exceeds doctor limit: " + f);
         const rel = storeRelative(root, f);
-        if (topicScope(rel)) {
+        if (await topicScope(root, rel)) {
           const missing = missingMetadata(data.text, data.more);
           if (missing.length) metadata.push(rel + " \u2014 " + missing.join(", "));
           const warning = largeCard(rel, data.text, entry.size, !data.more);
@@ -2119,13 +2133,13 @@ async function search(c, cwd, query, options) {
     }
   }
   async function visit(scope, dir) {
-    const name = path11.basename(dir).toLowerCase();
-    if (dir !== scope && name === "archive" && !options.includeArchive) return;
-    if (dir !== scope && name === "claude-import" && !options.includeClaudeImport) return;
     const files = [], folders = [];
     try {
       if (!(await exists(dir))?.isDirectory() || await guarded(c.root, scope, dir) !== dir) return;
-      if (name === "branches" && path11.dirname(dir) === project) {
+      const folder2 = path11.dirname(dir) === project ? await specialProjectFolder(project, path11.basename(dir)) : void 0;
+      if (folder2 === "archive" && !options.includeArchive) return;
+      if (folder2 === "claude-import" && !options.includeClaudeImport) return;
+      if (folder2 === "branches") {
         if (branchNote) files.push(path11.join(dir, path11.basename(branchNote)));
       } else {
         for (const entry of await fs11.readdir(dir, { withFileTypes: true })) {

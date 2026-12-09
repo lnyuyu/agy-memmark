@@ -222,7 +222,23 @@ export function storeRelative(root: string, file: string) {
   return path.relative(root, file).split(path.sep).join("/");
 }
 
-export function topicScope(card: string) {
+export async function specialProjectFolder(project: string, folder: string) {
+  const name = folder.toLowerCase();
+  if (name !== "branches" && name !== "archive" && name !== "claude-import") return;
+  if (folder === name) return name;
+  // A case-sensitive volume can hold both "branches" and "Branches".
+  try {
+    const [actual, standard] = await Promise.all([folder, name].map(part =>
+      fs.lstat(path.join(project, part), { bigint: true }),
+    ));
+    if (actual.isDirectory() && standard.isDirectory() &&
+        actual.dev === standard.dev && actual.ino === standard.ino) return name;
+  } catch (error) {
+    if (code(error) !== "ENOENT") throw error;
+  }
+}
+
+export async function topicScope(root: string, card: string) {
   const parts = card.split("/");
   if (parts.some(p => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
     return;
@@ -231,7 +247,7 @@ export function topicScope(card: string) {
   const name = parts.at(-1)!;
   if (parts.length <= start || !/\.md$/i.test(name) || /^MEMORY\.md$/i.test(name))
     return;
-  if (parts.slice(start, -1).some(p => /^(branches|archive|claude-import)$/i.test(p)))
+  if (start === 2 && await specialProjectFolder(projectDir(root, parts[1]), parts[2]))
     return;
   return parts.slice(0, start).join("/");
 }

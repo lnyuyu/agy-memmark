@@ -1466,6 +1466,29 @@ test("capacity distinguishes card bytes and physical lines, remains advisory on 
   assert.equal(await fs.readFile(saved.file, "utf8"), header + "still saved");
 });
 
+test("capacity exempts reserved directories only at the project root", async (t) => {
+  const f = await fixture(t);
+  const { slot } = await f.res();
+  const content = "---\nname: card\ndescription: Note\ntype: project\n---\n" + "row\n".repeat(196);
+  const largeCards = report => report.warnings.filter(w => w.kind === "large-card").map(w => w.path);
+  const expected = [];
+  for (const name of ["branches", "archive", "claude-import"]) {
+    for (const [scope, card, isTopic] of [
+      ["global", `${name}/card.md`, true],
+      ["project", `topics/${name}/card.md`, true],
+      ["project", `${name}/card.md`, false],
+    ]) {
+      const file = (scope === "global" ? "global/" : `projects/${slot}/`) + card;
+      const saved = await f.run(["save"], { scope, card, content, title: "Card", summary: "Note", expected: "new" });
+      assert.deepEqual(largeCards(saved), isTopic ? [file] : [], file);
+      if (isTopic) expected.push(file);
+    }
+  }
+  const report = await f.run(["doctor"]);
+  assert.equal(report.ok, true);
+  assert.deepEqual(largeCards(report).sort(), expected.sort());
+});
+
 test("search ranks literal phrases before all-word lines and returns bounded UTF-8 excerpts", async (t) => {
   const f = await fixture(t);
   const { slot } = await f.res();
@@ -1506,20 +1529,29 @@ test("search ranks literal phrases before all-word lines and returns bounded UTF
   assert.equal((await f.run(["search", "beyond-limit"])).total, 0);
 });
 
-test("search treats only the project root branches directory as branch notes", async (t) => {
+test("search filters special directories only at the project root", async (t) => {
   const f = await fixture(t);
-  const { slot, projectIndex } = await f.run(["status"]);
+  const { slot } = await f.res();
   const prefix = "projects/" + slot + "/";
-  const nested = prefix + "topics/branches/card.md";
-  const imported = prefix + "claude-import/notes/branches/decision.md";
-  const global = "global/branches/card.md";
-  await data(projectIndex, "Project links");
-  for (const file of [nested, imported, global, prefix + "branches/other.md"])
-    await data(path.join(f.root, file), "branch-folder-needle");
+  const word = "folder-scope-needle";
+  const topics = ["archive", "branches", "claude-import"].flatMap(dir => [
+    prefix + "topics/" + dir + "/card.md", "global/" + dir + "/card.md",
+  ]);
+  const archived = prefix + "archive/claude-import/card.md";
+  for (const file of [...topics, archived, prefix + "branches/other.md"])
+    await data(path.join(f.root, file), word);
+
+  const source = path.join(f.base, "source");
+  const originals = ["archive/decision.md", "branches/decision.md"];
+  for (const file of originals) await data(path.join(source, file), word);
+  await f.run(["import-claude", "--from", source, "--workspace", f.work, "--apply"]);
+  const imported = originals.map(file => prefix + "claude-import/notes/" + file);
+
   const paths = async (...flags) =>
-    (await f.run(["search", "branch-folder-needle", f.work, ...flags])).matches.map(hit => hit.path);
-  assert.deepEqual(await paths(), [nested, global]);
-  assert.deepEqual(await paths("--include-claude-import"), [imported, nested, global]);
+    (await f.run(["search", word, f.work, ...flags])).matches.map(hit => hit.path).sort();
+  assert.deepEqual(await paths(), [...topics].sort());
+  assert.deepEqual(await paths("--include-archive"), [...topics, archived].sort());
+  assert.deepEqual(await paths("--include-claude-import"), [...topics, ...imported].sort());
 });
 
 test("search isolates projects, active branches, imports, archives and filesystem links", async (t) => {
@@ -1558,6 +1590,29 @@ test("search isolates projects, active branches, imports, archives and filesyste
   assert.equal(ambiguous.state, "ambiguous");
   assert.deepEqual(ambiguous.matches.map(hit => hit.path), ["global/fact.md"]);
   assert.equal(await fs.stat(path.join(f.root, "registry.json")).catch(() => null), null);
+});
+
+test("search and doctor recognize the physical project branches directory", async (t) => {
+  const f = await fixture(t);
+  const { slot, projectIndex } = await f.run(["status"]);
+  const project = path.dirname(projectIndex);
+  const card = "Branches/note.md";
+  await data(path.join(project, card), "mixed-case-needle\n" + "row\n".repeat(200));
+  await data(projectIndex, "- [Note](" + card + ")\n");
+  const isBranchDirectory = await fs.stat(path.join(project, "branches")).then(
+    () => true,
+    error => {
+      assert.equal(error.code, "ENOENT");
+      return false;
+    },
+  );
+  const expected = isBranchDirectory ? [] : ["projects/" + slot + "/" + card];
+  // Case-sensitive volumes now contain both directories side by side.
+  await fs.mkdir(path.join(project, "branches"), { recursive: true });
+  const { matches } = await f.run(["search", "mixed-case-needle"]);
+  assert.deepEqual(matches.map(hit => hit.path), expected);
+  const { warnings } = await f.run(["doctor"]);
+  assert.deepEqual(warnings.filter(w => w.kind === "large-card").map(w => w.path), expected);
 });
 
 test("store replacement preserves errors and retries only brief Windows locks", async (t) => {

@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { resolve } from "./registry.js";
 import { memoryPaths } from "./render.js";
-import { type Config, code, exists, guarded, small, smallFileLimit, storeRelative } from "./store.js";
+import { type Config, code, exists, guarded, small, smallFileLimit, specialProjectFolder, storeRelative } from "./store.js";
 
 type Hit = { path: string; line: number; snippet: string; acrossLines?: boolean };
 const snippetBytes = 240;
@@ -82,13 +82,15 @@ export async function search(c: Config, cwd: string, query: string, options: Sea
   }
 
   async function visit(scope: string, dir: string) {
-    const name = path.basename(dir).toLowerCase();
-    if (dir !== scope && name === "archive" && !options.includeArchive) return;
-    if (dir !== scope && name === "claude-import" && !options.includeClaudeImport) return;
     const files: string[] = [], folders: string[] = [];
     try {
       if (!(await exists(dir))?.isDirectory() || await guarded(c.root, scope, dir) !== dir) return;
-      if (name === "branches" && path.dirname(dir) === project) {
+      const folder = path.dirname(dir) === project
+        ? await specialProjectFolder(project, path.basename(dir))
+        : undefined;
+      if (folder === "archive" && !options.includeArchive) return;
+      if (folder === "claude-import" && !options.includeClaudeImport) return;
+      if (folder === "branches") {
         if (branchNote) files.push(path.join(dir, path.basename(branchNote)));
       } else {
         for (const entry of await fs.readdir(dir, { withFileTypes: true })) {

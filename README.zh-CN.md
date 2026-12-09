@@ -208,7 +208,7 @@ node dist/cli.mjs search "离线 缓存" "/项目绝对路径" --limit 5
 
 每条结果给出相对于记忆库根目录的 `path`、从 1 开始的 `line`，以及命中附近最多 240 个 UTF-8 字节的 `snippet`。完整短语排在最前，其次是同一行含有全部查询词的结果。若查询词分散在同一张卡的几行里，返回一条带 `acrossLines` 的结果，定位到第一个查询词。索引按行匹配。搜索忽略大小写，每组先显示项目结果，再显示全局结果。默认返回 20 条，最多可取 50 条。`total` 是应用条数限制前的命中总数。
 
-搜索包含当前分支便签。项目归属有歧义时只搜全局。归档和导入目录分别用 `--include-archive` 和 `--include-claude-import` 纳入。搜索会跳过文件系统链接，每个 Markdown 文件最多读取前 512 KiB。`partialFiles` 表示只扫描了部分内容的文件数，`unreadable` 表示无法检查的条目数。
+仅 `projects/<slot>/` 的直接子目录 `branches/`、`archive/` 和 `claude-import/` 有特殊含义。搜索包含当前分支便签。使用 `--include-archive` 或 `--include-claude-import` 可分别纳入归档或导入目录及其内容。项目归属有歧义时只搜全局。搜索会跳过文件系统链接，每个 Markdown 文件最多读取前 512 KiB。`partialFiles` 表示只扫描了部分内容的文件数，`unreadable` 表示无法检查的条目数。
 
 ### 容量提醒
 

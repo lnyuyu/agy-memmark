@@ -128,7 +128,7 @@ export async function save(
     return { file, revision };
   });
   const rel = storeRelative(root, saved.file);
-  const cardWarning = topicScope(rel) && largeCard(rel, content, Buffer.byteLength(content));
+  const cardWarning = await topicScope(root, rel) && largeCard(rel, content, Buffer.byteLength(content));
   const warnings = await snapshotWarnings(c, cwd);
   return { ...saved, warnings: cardWarning ? [...warnings, cardWarning] : warnings };
 }

@@ -39,7 +39,7 @@ export async function recordCard(id: unknown, root: string, file: string) {
   const key = sessionKey(id);
   if (!key) return;
   const card = storeRelative(root, file);
-  if (!topicScope(card)) return;
+  if (!await topicScope(root, card)) return;
   const dir = await cacheDirectory();
   if (within(root, dir) || within(dir, root)) return;
   await privateDir(dir);
@@ -213,9 +213,10 @@ export async function auditStop(p: StopPayload) {
   const issues: string[] = [];
   const indexes: IndexCache = new Map();
   for (const { root: recordedRoot, card } of cards) {
-    const sub = topicScope(card);
-    if (root !== recordedRoot || !sub) continue;
+    if (root !== recordedRoot) continue;
     try {
+      const sub = await topicScope(root, card);
+      if (!sub) continue;
       // Post verified the slot at write time. Stop may arrive after a checkout.
       const scope = path.join(root, sub);
       const file = await direct(root, scope, path.join(root, card));
