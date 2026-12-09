@@ -37,6 +37,7 @@ export async function search(c: Config, cwd: string, query: string, options: Sea
   let total = 0, partialFiles = 0, unreadable = 0;
   const r = await resolve(c.root, cwd);
   const { projectIndex, globalIndex, branchNote } = memoryPaths(c, r);
+  const project = projectIndex ? path.dirname(projectIndex) : null;
 
   function collect(file: string, text: string, more: boolean) {
     if (more) partialFiles++;
@@ -87,8 +88,8 @@ export async function search(c: Config, cwd: string, query: string, options: Sea
     const files: string[] = [], folders: string[] = [];
     try {
       if (!(await exists(dir))?.isDirectory() || await guarded(c.root, scope, dir) !== dir) return;
-      if (dir !== scope && name === "branches") {
-        if (branchNote && path.dirname(branchNote) === dir) files.push(branchNote);
+      if (name === "branches" && path.dirname(dir) === project) {
+        if (branchNote) files.push(path.join(dir, path.basename(branchNote)));
       } else {
         for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
           const file = path.join(dir, entry.name);
@@ -108,10 +109,7 @@ export async function search(c: Config, cwd: string, query: string, options: Sea
     }
     for (const child of folders.sort()) await visit(scope, child);
   }
-  if (projectIndex) {
-    const dir = path.dirname(projectIndex);
-    await visit(dir, dir);
-  }
+  if (project) await visit(project, project);
   const global = path.dirname(globalIndex);
   await visit(global, global);
   return {

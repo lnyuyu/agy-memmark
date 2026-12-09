@@ -1506,6 +1506,22 @@ test("search ranks literal phrases before all-word lines and returns bounded UTF
   assert.equal((await f.run(["search", "beyond-limit"])).total, 0);
 });
 
+test("search treats only the project root branches directory as branch notes", async (t) => {
+  const f = await fixture(t);
+  const { slot, projectIndex } = await f.run(["status"]);
+  const prefix = "projects/" + slot + "/";
+  const nested = prefix + "topics/branches/card.md";
+  const imported = prefix + "claude-import/notes/branches/decision.md";
+  const global = "global/branches/card.md";
+  await data(projectIndex, "Project links");
+  for (const file of [nested, imported, global, prefix + "branches/other.md"])
+    await data(path.join(f.root, file), "branch-folder-needle");
+  const paths = async (...flags) =>
+    (await f.run(["search", "branch-folder-needle", f.work, ...flags])).matches.map(hit => hit.path);
+  assert.deepEqual(await paths(), [nested, global]);
+  assert.deepEqual(await paths("--include-claude-import"), [imported, nested, global]);
+});
+
 test("search isolates projects, active branches, imports, archives and filesystem links", async (t) => {
   const f = await fixture(t);
   const local = (await f.res()).slot;
