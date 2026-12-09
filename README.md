@@ -144,7 +144,7 @@ if (result.status === 0 && result.stdout) context.push(result.stdout);
 
 ### Codex CLI & Claude Code
 
-Save this startup adapter as a user-owned `memmark-start.mjs`:
+Save this startup adapter as a user-owned `memmark-start.mjs`. It puts a nonempty snapshot in `hookSpecificOutput.additionalContext`. This preserves the leading `[agy-memmark]` as text when Codex parses hook output.
 
 ```js
 import { readFileSync } from "node:fs";
@@ -157,7 +157,11 @@ try {
   if (typeof cwd === "string" && path.isAbsolute(cwd)) {
     const cli = path.join(homedir(), ".gemini/config/plugins/agy-memmark/dist/cli.mjs");
     const r = spawnSync(process.execPath, [cli, "snapshot", cwd], { encoding: "utf8", timeout: 4500 });
-    if (r.status === 0) process.stdout.write(r.stdout);
+    if (r.status === 0 && r.stdout) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: r.stdout },
+      }));
+    }
   }
 } catch {
   /* Startup continues without memory. */

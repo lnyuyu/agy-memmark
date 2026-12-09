@@ -144,7 +144,7 @@ if (r.status === 0 && r.stdout) context.push(r.stdout);
 
 ### Codex CLI 与 Claude Code
 
-将以下启动适配器保存为你自己管理的 `memmark-start.mjs`：
+将以下启动适配器保存为你自己管理的 `memmark-start.mjs`。它把非空快照放进 `hookSpecificOutput.additionalContext`，这样 Codex 解析钩子输出时，会把开头的 `[agy-memmark]` 当作正文。
 
 ```js
 import { readFileSync } from "node:fs";
@@ -157,7 +157,11 @@ try {
   if (typeof cwd === "string" && path.isAbsolute(cwd)) {
     const cli = path.join(homedir(), ".gemini/config/plugins/agy-memmark/dist/cli.mjs");
     const r = spawnSync(process.execPath, [cli, "snapshot", cwd], { encoding: "utf8", timeout: 4500 });
-    if (r.status === 0) process.stdout.write(r.stdout);
+    if (r.status === 0 && r.stdout) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: r.stdout },
+      }));
+    }
   }
 } catch {
   /* 宿主继续正常启动 */

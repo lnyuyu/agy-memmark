@@ -99,6 +99,34 @@ test("shipped bundle installs without dependencies, survives updates, and uninst
   for (const file of ["LICENSE", "INSTALL.md", "README.md", "README.zh-CN.md", "dist/cli.mjs"])
     await fs.access(path.join(target, file));
   await assertLocalDocLinks(target, ["README.md", "README.zh-CN.md", "INSTALL.md"]);
+  await t.test("both documented startup adapters deliver the snapshot as hook context", async () => {
+    const populated = path.join(base, "bridge-store");
+    await fs.mkdir(path.join(populated, "global"), { recursive: true });
+    await fs.writeFile(path.join(populated, "global/MEMORY.md"), '索引 "offline"\n第二行\n');
+    const runNode = (args, root) => {
+      const r = spawnSync(process.execPath, args, {
+        env: { ...env, AGY_MEMMARK_ROOT: root },
+        input: JSON.stringify({ hook_event_name: "SessionStart", source: "startup", cwd: base }),
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    const snapshot = runNode([path.join(target, "dist/cli.mjs"), "snapshot", base], populated);
+    assert.match(snapshot, /索引 "offline"\n第二行/);
+    for (const doc of ["README.md", "README.zh-CN.md"]) {
+      const markdown = await fs.readFile(path.join(target, doc), "utf8");
+      const section = markdown.slice(markdown.indexOf("### Codex CLI"));
+      const example = /```js\r?\n([\s\S]*?)\r?\n```/.exec(section);
+      assert.ok(example, doc);
+      const adapter = path.join(base, "memmark-start.mjs");
+      await fs.writeFile(adapter, example[1]);
+      assert.equal(runNode([adapter], store), "");
+      assert.deepEqual(JSON.parse(runNode([adapter], populated)), {
+        hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: snapshot },
+      });
+    }
+  });
   env.AGY_MEMMARK_ROOT = target;
   assert.notEqual(run("--uninstall").status, 0);
   env.AGY_MEMMARK_ROOT = store;
