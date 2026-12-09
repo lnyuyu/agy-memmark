@@ -1,27 +1,33 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  type Config,
   exists,
   guarded,
   projectDir,
   safeName,
   within,
   small,
+  storeRelative,
+  topicScope,
 } from "./store.js";
 import { locked, replace, resolve, readRegistry } from "./registry.js";
 import { branchFile } from "./identity.js";
 import { entryTarget } from "./save.js";
-import { missingMetadata, topicScope } from "./audit.js";
+import { missingMetadata } from "./audit.js";
+import { largeCard, snapshotWarnings } from "./capacity.js";
 
 const indexLink = /(\[(?:\\.|[^\]\\\n])+\]\()(<[^>\n]+>|[^)\n]+)\)/g;
 const linkPath = (href: string) => href.replace(/^<|>$/g, "").split("#")[0];
 
-export async function doctor(root: string) {
+export async function doctor(c: Config, cwd: string) {
+  const { root } = c;
   const files = new Map<string, string>(),
-    truncated = new Set<string>(),
+    slots: string[] = [],
     errors: string[] = [],
     wiki: string[] = [],
     metadata: string[] = [];
+  const cardWarnings: NonNullable<ReturnType<typeof largeCard>>[] = [];
   const edges = new Map<string, string[]>(),
     roots = new Set<string>(),
     stems = new Map<string, number>();
@@ -39,9 +45,13 @@ export async function doctor(root: string) {
       else if (entry.isFile() && /\.md$/i.test(f)) {
         await guarded(root, sub, f);
         const data = await small(f, 2 * 1024 * 1024);
-        if (data.more) {
-          errors.push("File exceeds doctor limit: " + f);
-          truncated.add(f);
+        if (data.more) errors.push("File exceeds doctor limit: " + f);
+        const rel = storeRelative(root, f);
+        if (topicScope(rel)) {
+          const missing = missingMetadata(data.text, data.more);
+          if (missing.length) metadata.push(rel + " — " + missing.join(", "));
+          const warning = largeCard(rel, data.text, entry.size, !data.more);
+          if (warning) cardWarnings.push(warning);
         }
         files.set(f, data.text);
         const stem = path.basename(f, ".md");
@@ -80,6 +90,7 @@ export async function doctor(root: string) {
         continue;
       }
       const dir = projectDir(root, entry.name);
+      slots.push(entry.name);
       roots.add(path.join(dir, "MEMORY.md"));
       await visit(dir, dir);
     }
@@ -107,11 +118,6 @@ export async function doctor(root: string) {
         }
       }
     }
-    const rel = path.relative(root, f).split(path.sep).join("/");
-    if (topicScope(rel)) {
-      const missing = missingMetadata(body, truncated.has(f));
-      if (missing.length) metadata.push(rel + " — " + missing.join(", "));
-    }
     for (const m of body.matchAll(/\[\[([^\]\n]+)\]\]/g)) {
       const ref = m[1].split(/[|#]/)[0];
       if (!ref) continue;
@@ -131,6 +137,7 @@ export async function doctor(root: string) {
   const orphans = [...files.keys()]
     .filter((f) => !reachable.has(f))
     .map((f) => path.relative(root, f));
+  cardWarnings.sort((a, b) => a.path.localeCompare(b.path));
   return {
     ok: !errors.length && !orphans.length,
     files: files.size,
@@ -139,6 +146,7 @@ export async function doctor(root: string) {
     orphans,
     wikiWarnings: wiki.sort(),
     metadataWarnings: metadata.sort(),
+    warnings: [...await snapshotWarnings(c, cwd, slots), ...cardWarnings],
   };
 }
 

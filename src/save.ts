@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { exists, guarded, projectDir, safeName } from "./store.js";
+import { type Config, exists, guarded, projectDir, safeName, storeRelative, topicScope } from "./store.js";
+import { largeCard, snapshotWarnings } from "./capacity.js";
 import {
   locked,
   readRegistry,
@@ -61,10 +62,11 @@ async function updateEntry(
 }
 
 export async function save(
-  root: string,
+  c: Config,
   cwd: string,
   input: Record<string, unknown>,
 ) {
+  const { root } = c;
   const { card, title, summary, content, expected, scope } = input;
   if (scope !== "project" && scope !== "global")
     throw Error("Choose project or global scope");
@@ -92,7 +94,7 @@ export async function save(
   if (card.split("/").some((part) => part.toLowerCase() === "memory.md"))
     throw Error("Choose a card, not an index");
   await privateDir(root);
-  return locked(root, async () => {
+  const saved = await locked(root, async () => {
     const r = scope === "project" ? await resolve(root, cwd) : null;
     if (scope === "project" && !r?.slot) throw Error("No unique project slot");
     const dir = r ? projectDir(root, r.slot) : path.join(root, "global");
@@ -125,6 +127,10 @@ export async function save(
       await recordIdentity(root, await readRegistry(root), r.slot, r.identity);
     return { file, revision };
   });
+  const rel = storeRelative(root, saved.file);
+  const cardWarning = topicScope(rel) && largeCard(rel, content, Buffer.byteLength(content));
+  const warnings = await snapshotWarnings(c, cwd);
+  return { ...saved, warnings: cardWarning ? [...warnings, cardWarning] : warnings };
 }
 
 export async function ensureFolderEntry(

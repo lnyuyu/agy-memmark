@@ -66,20 +66,25 @@ export function stripComments(source: string) {
 }
 const marker = "[… see file]";
 const byteCost = (line: string) => Buffer.byteLength(line) + 1;
+type Section = { rows: string[]; file?: string; readLimited?: boolean };
+export type SnapshotScope = Pick<Resolution, "state" | "slot" | "identity">;
 
 // Charge each line its trailing newline; the final join spends one byte less.
-function fitSections(blocks: string[][], c: Config) {
-  const sizes = blocks.map((rows) =>
-    rows.reduce((sum, row) => sum + byteCost(row), 0),
-  );
+export function sectionBytes(rows: string[]) {
+  return rows.reduce((sum, row) => sum + byteCost(row), 0);
+}
+export function fitSections(blocks: Section[], c: Config, onClip?: (file: string) => void) {
+  const sizes = blocks.map(({ rows }) => sectionBytes(rows));
   let bytes = c.bytes + 1,
     lines = c.lines;
   const result: string[] = [];
-  for (const [i, rows] of blocks.entries()) {
+  for (const [i, { rows, file }] of blocks.entries()) {
     const count = blocks.length - i;
     const byteShare = Math.floor(bytes / count),
       lineShare = Math.floor(lines / count);
     if (byteShare < byteCost(marker) || lineShare < 1) {
+      if (onClip)
+        for (const section of blocks.slice(i)) if (section.file) onClip(section.file);
       if (bytes >= byteCost(marker) && lines > 0) result.push(marker);
       break;
     }
@@ -92,7 +97,7 @@ function fitSections(blocks: string[][], c: Config) {
       lines -
       blocks
         .slice(i + 1)
-        .reduce((sum, b) => sum + Math.min(b.length, lineShare), 0);
+        .reduce((sum, b) => sum + Math.min(b.rows.length, lineShare), 0);
     const clipped = sizes[i] > available || rows.length > room;
     let used = 0,
       added = 0;
@@ -108,6 +113,7 @@ function fitSections(blocks: string[][], c: Config) {
       added++;
     }
     if (clipped) {
+      if (file) onClip?.(file);
       result.push(marker);
       used += byteCost(marker);
       added++;
@@ -118,7 +124,7 @@ function fitSections(blocks: string[][], c: Config) {
   return result.join("\n");
 }
 
-export function memoryPaths(c: Config, r: Resolution) {
+export function memoryPaths(c: Config, r: SnapshotScope) {
   const g = path.join(c.root, "global"),
     p = r.slot ? projectDir(c.root, r.slot) : "";
   const branch = r.identity?.branch;
@@ -133,7 +139,7 @@ export function memoryPaths(c: Config, r: Resolution) {
   };
 }
 
-export async function render(c: Config, r: Resolution) {
+export async function snapshotSections(c: Config, r: SnapshotScope) {
   const { globalIndex, projectIndex, branchNote } = memoryPaths(c, r);
   const g = path.dirname(globalIndex);
   const p = projectIndex ? path.dirname(projectIndex) : "";
@@ -146,7 +152,7 @@ export async function render(c: Config, r: Resolution) {
   if (r.state === "ambiguous")
     header.push("Project identity conflict; global memory only.");
   if (note) header.push("Branch note: " + note);
-  const blocks = [header];
+  const blocks: Section[] = [{ rows: header }];
   async function section(label: string, dir: string, file: string) {
     const actual = await guarded(c.root, dir, file);
     if (!(await exists(actual))) return;
@@ -163,7 +169,7 @@ export async function render(c: Config, r: Resolution) {
       .split(/\r?\n/)
       .filter((line) => line.trim());
     if (data.more) rows.push(marker);
-    if (rows.length) blocks.push([label, ...rows]);
+    if (rows.length) blocks.push({ rows: [label, ...rows], file, readLimited: data.more });
   }
   if (p) {
     const dir = await guarded(c.root, p, path.join(p, "branches"));
@@ -205,5 +211,10 @@ export async function render(c: Config, r: Resolution) {
     g,
     path.join(g, "MEMORY.md"),
   );
+  return blocks;
+}
+
+export async function render(c: Config, r: Resolution) {
+  const blocks = await snapshotSections(c, r);
   return blocks.length > 1 ? fitSections(blocks, c) : "";
 }

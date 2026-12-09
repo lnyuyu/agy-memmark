@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import type { Stats } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -27,10 +28,17 @@ export function absoluteFile(file: string) {
     ? /^(?:[a-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/][^\\/]+)/i.test(file)
     : path.isAbsolute(file);
 }
-export async function small(file: string, limit = 512 * 1024) {
-  const handle = await fs.open(file, "r");
+export const smallFileLimit = 512 * 1024;
+export async function small(file: string, limit = smallFileLimit, expected?: Stats) {
+  const flags = expected
+    ? fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    : "r";
+  const handle = await fs.open(file, flags);
   try {
-    if (!(await handle.stat()).isFile()) throw Error("Expected regular file");
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw Error("Expected regular file");
+    if (expected && (stat.nlink !== 1 || stat.dev !== expected.dev || stat.ino !== expected.ino))
+      throw Error("File changed during scan");
     const b = Buffer.alloc(limit + 1);
     let length = 0;
     while (length < b.length) {
@@ -43,12 +51,10 @@ export async function small(file: string, limit = 512 * 1024) {
       if (!bytesRead) break;
       length += bytesRead;
     }
-    return {
-      text: b
-        .toString("utf8", 0, Math.min(length, limit))
-        .replace(/^\uFEFF/, ""),
-      more: length > limit,
-    };
+    const more = length > limit;
+    // A bounded prefix can end inside a UTF-8 character.
+    const text = new TextDecoder().decode(b.subarray(0, Math.min(length, limit)), { stream: more });
+    return { text, more };
   } finally {
     await handle.close();
   }
@@ -210,4 +216,22 @@ export async function guarded(root: string, subtree: string, file: string) {
 export function projectDir(root: string, slot: string) {
   if (!safeName(slot)) throw Error("Invalid project slot");
   return path.join(root, "projects", slot);
+}
+
+export function storeRelative(root: string, file: string) {
+  return path.relative(root, file).split(path.sep).join("/");
+}
+
+export function topicScope(card: string) {
+  const parts = card.split("/");
+  if (parts.some(p => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
+    return;
+  const start = parts[0] === "global" ? 1 : 2;
+  if (start === 2 && (parts[0] !== "projects" || !safeName(parts[1]))) return;
+  const name = parts.at(-1)!;
+  if (parts.length <= start || !/\.md$/i.test(name) || /^MEMORY\.md$/i.test(name))
+    return;
+  if (parts.slice(start, -1).some(p => /^(branches|archive|claude-import)$/i.test(p)))
+    return;
+  return parts.slice(0, start).join("/");
 }

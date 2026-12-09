@@ -7,10 +7,11 @@ import { hook, snapshot } from "./hooks.js";
 import { memoryPaths } from "./render.js";
 import { importClaude } from "./import-claude.js";
 import { save } from "./save.js";
+import { search } from "./search.js";
 
 const [cmd, ...args] = process.argv.slice(2);
 const usage =
-  "Usage: snapshot|status|resolve [workspace]; doctor; link SLOT [workspace]; archive BRANCH [workspace]; save [workspace] < JSON; import-claude --from DIR --workspace DIR [--apply]";
+  "Usage: snapshot|status|resolve [workspace]; doctor; search QUERY [workspace] [--limit N] [--include-archive] [--include-claude-import]; link SLOT [workspace]; archive BRANCH [workspace]; save [workspace] < JSON; import-claude --from DIR --workspace DIR [--apply]";
 function positional(min: number, max: number) {
   if (
     args.length < min ||
@@ -51,6 +52,23 @@ async function run() {
     return startupText();
   }
   const c = await config();
+  if (cmd === "search") {
+    const { values, positionals } = parseArgs({
+      args, allowPositionals: true,
+      options: {
+        limit: { type: "string" },
+        "include-archive": { type: "boolean" },
+        "include-claude-import": { type: "boolean" },
+      },
+    });
+    if (!positionals.length || positionals.length > 2 || positionals[1]?.trim() === "")
+      throw Error(usage);
+    return search(c, path.resolve(positionals[1] ?? "."), positionals[0], {
+      limit: Number(values.limit ?? 20),
+      includeArchive: !!values["include-archive"],
+      includeClaudeImport: !!values["include-claude-import"],
+    });
+  }
   if (cmd === "import-claude") {
     const { values } = parseArgs({
       args,
@@ -70,7 +88,7 @@ async function run() {
   }
   if (cmd === "doctor") {
     positional(0, 0);
-    const report = await doctor(c.root);
+    const report = await doctor(c, process.cwd());
     if (!report.ok) process.exitCode = 1;
     return report;
   }
@@ -92,7 +110,7 @@ async function run() {
       chunks.push(chunk);
     }
     return save(
-      c.root,
+      c,
       cwd,
       JSON.parse(Buffer.concat(chunks).toString("utf8")),
     );

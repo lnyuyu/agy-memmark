@@ -1381,6 +1381,211 @@ test("doctor reports topic-card metadataWarnings without breaking ok and skips n
   ]);
 });
 
+test("capacity measures the same combined UTF-8 rows as a branch startup", async (t) => {
+  const f = await fixture(t);
+  f.git(f.work, "init", "-q", "-b", "feat/capacity");
+  const { slot, projectIndex, branchNote, globalIndex } = await f.run(["status"]);
+  const branchPath = "branches/" + path.basename(branchNote);
+  await data(projectIndex, "- [Current](" + branchPath + ")\r\n项目\n");
+  await data(branchNote, "---\nname: hidden\n---\n分支 <!-- hide this -->🙂\n");
+  await data(globalIndex, Array(12).fill("全局摘要").join("\r\n"));
+  const note = { scope: "global", card: "fact.md", title: "Fact",
+    summary: "use this", content: "fact", expected: "new" };
+  const saved = await f.run(["save"], note);
+  const full = await f.run(["snapshot"], undefined, { raw: true });
+  const bytes = Buffer.byteLength(full), lines = full.split("\n").length;
+  const paths = [branchNote, projectIndex, globalIndex].map(p => path.relative(f.root, p).split(path.sep).join("/"));
+  const config = path.join(f.home, ".gemini/cache/agy-memmark/config.json");
+  for (const [maxBytes, maxLines, kind] of [
+    [Math.floor(bytes * 1.25) + 1, lines * 2, null],
+    [Math.floor(bytes * 1.25), lines * 2, "snapshot-near-limit"],
+    [bytes, lines, "snapshot-near-limit"],
+    [bytes - 1, lines * 2, "snapshot-over-limit"],
+    [bytes * 2, lines - 1, "snapshot-over-limit"],
+    [bytes * 2, 1, "snapshot-over-limit"],
+  ]) {
+    await data(config, JSON.stringify({ maxBytes, maxLines }));
+    const scope = "projects/" + slot;
+    const expected = kind ? [{ kind, scope, paths, bytes, lines, maxBytes, maxLines }] : [];
+    const retry = await f.run(["save"], note);
+    assert.equal(retry.revision, saved.revision);
+    const report = await f.run(["doctor"]);
+    assert.equal(report.ok, true);
+    const snapshot = await f.run(["snapshot"], undefined, { raw: true });
+    assert.equal(snapshot === full, kind !== "snapshot-over-limit");
+    if (kind === "snapshot-over-limit") {
+      const labels = ["Current branch", "Project links (relative to project index)",
+        "Global links (relative to global index)"];
+      const sections = output => labels.map((label, i) => {
+        const body = output.split("\n" + label + "\n")[1];
+        return body?.split("\n" + labels[i + 1] + "\n")[0];
+      });
+      const shown = sections(snapshot), whole = sections(full);
+      expected[0].clipped = paths.filter((_, i) => shown[i] !== whole[i]);
+    }
+    assert.deepEqual(retry.warnings, expected);
+    assert.deepEqual(report.warnings, expected);
+  }
+  await data(config, JSON.stringify({ maxBytes: 2048 }));
+  await data(globalIndex, "前".repeat(9000) + "\n- [Fact](fact.md)\n");
+  const capped = (await f.run(["doctor"])).warnings[0];
+  assert.equal(capped.kind, "snapshot-read-limit");
+  assert.deepEqual(capped.readLimited, ["global/MEMORY.md"]);
+});
+
+test("capacity distinguishes card bytes and physical lines, remains advisory on save and Stop", async (t) => {
+  const f = await fixture(t);
+  const h = auditHooks(f, "capacity");
+  const header = "---\r\nname: card\r\ndescription: Note\r\ntype: project\r\n---\r\n";
+  const note = { scope: "project", card: "notes/card.md", title: "Card",
+    summary: "short", expected: "new" };
+  const body = header + "x".repeat(8192 - Buffer.byteLength(header));
+  let expected = "new";
+  for (const [content, warn, lines] of [
+    [body, false, 6], [body + "界", true, 6],
+    [header + "行\r\n".repeat(195), false, 200],
+    [header + "行\r\n".repeat(196), true, 201],
+  ]) {
+    const saved = await f.run(["save"], { ...note, expected, content });
+    expected = saved.revision;
+    assert.equal(await fs.readFile(saved.file, "utf8"), content);
+    const warnings = warn ? [{ kind: "large-card", path: path.relative(f.root, saved.file).split(path.sep).join("/"),
+      bytes: Buffer.byteLength(content), lines, maxBytes: 8192, maxLines: 200 }] : [];
+    assert.deepEqual(saved.warnings, warnings);
+    const report = await f.run(["doctor"]);
+    assert.equal(report.ok, true);
+    assert.deepEqual(report.warnings, warnings);
+    await h.post(saved.file);
+    assert.deepEqual(await h.stop(), {});
+  }
+  await data(path.join(f.root, "projects/other/MEMORY.md"), Array(180).fill("row").join("\n"));
+  assert.ok((await f.run(["doctor"])).warnings.some(w => w.paths?.includes("projects/other/MEMORY.md")));
+  await fs.mkdir(path.join(f.root, "global/MEMORY.md"), { recursive: true });
+  const saved = await f.run(["save"], { ...note, expected, content: header + "still saved" });
+  assert.ok(saved.warnings.some(w => w.kind === "snapshot-unavailable"));
+  assert.equal(await fs.readFile(saved.file, "utf8"), header + "still saved");
+});
+
+test("search ranks literal phrases before all-word lines and returns bounded UTF-8 excerpts", async (t) => {
+  const f = await fixture(t);
+  const { slot } = await f.res();
+  const project = "projects/" + slot + "/";
+  const query = "a+b [规格]";
+  const prefix = "İ🙂".repeat(250);
+  const matchedLine = prefix + "A+B [规格]" + "尾🙂".repeat(200);
+  await data(path.join(f.root, project, "a.md"), "A+B\n[规格]\n[规格] then A+B\n".repeat(30));
+  await data(path.join(f.root, project, "z/中文.md"), "\uFEFFheading\r\n\r\n" + matchedLine);
+  await data(path.join(f.root, "global/fact.md"), "literal a+b [规格]\n");
+  await data(path.join(f.root, "global/history.md"), "Past\rA+B\rCurrent\r[规格]\r");
+  await data(path.join(f.root, "global/MEMORY.md"), "A+B\n[规格]\n");
+  const run = (...args) => f.run(["search", query, f.work, ...args]);
+  const result = await run();
+  assert.equal(result.total, 33);
+  assert.equal(result.matches.length, 20);
+  const [first, second, third] = result.matches;
+  assert.deepEqual([first.path, first.line], [project + "z/中文.md", 3]);
+  assert.match(first.snippet, /^….*A\+B \[规格\].*…$/u);
+  assert.ok(Buffer.byteLength(first.snippet) <= 240 && !first.snippet.includes("\uFFFD"));
+  assert.ok(matchedLine.includes(first.snippet.slice(1, -1)));
+  assert.deepEqual(second, { path: "global/fact.md", line: 1, snippet: "literal a+b [规格]" });
+  assert.deepEqual(third, { path: project + "a.md", line: 3, snippet: "[规格] then A+B" });
+  assert.deepEqual((await run("--limit", "1")).matches, [first]);
+  const last = (await run("--limit", "50")).matches.at(-1);
+  assert.deepEqual(last, { path: "global/history.md", line: 2, snippet: "A+B", acrossLines: true });
+  for (const limit of ["0", "51", "1.5", "no"])
+    assert.match(await f.run(["search", query, "--limit", limit], undefined, { fail: true }), /limit/i);
+  for (const invalid of [" ", "汉".repeat(171)])
+    await f.run(["search", invalid], undefined, { fail: true });
+
+  const cap = 512 * 1024, tail = "end-marker";
+  await data(path.join(f.root, "global/long.md"), "x".repeat(cap - tail.length - 1) + tail + "界beyond-limit");
+  const limited = await f.run(["search", tail]);
+  assert.equal(limited.partialFiles, 1);
+  assert.match(limited.matches[0].snippet, /end-marker…$/);
+  assert.ok(Buffer.byteLength(limited.matches[0].snippet) <= 240);
+  assert.equal((await f.run(["search", "beyond-limit"])).total, 0);
+});
+
+test("search isolates projects, active branches, imports, archives and filesystem links", async (t) => {
+  const f = await fixture(t);
+  const local = (await f.res()).slot;
+  f.git(f.work, "init", "-q", "-b", "feat/first");
+  f.git(f.work, "remote", "add", "origin", "https://github.com/example/search.git");
+  const { slot, projectIndex, branchNote } = await f.run(["status"]);
+  const project = path.dirname(projectIndex);
+  const rel = p => path.relative(f.root, p).split(path.sep).join("/");
+  const word = "same-needle";
+  await data(branchNote, word);
+  await data(projectIndex, "Project links");
+  for (const name of ["branches/MEMORY.md", "archive/old.md", "claude-import/notes/import.md",
+    "not-markdown.txt"]) await data(path.join(project, name), word);
+  await data(path.join(f.root, "projects/stranger/fact.md"), word);
+  await data(path.join(f.root, "global/fact.md"), word);
+  await fs.symlink(path.join(project, "archive"), path.join(project, "alias"), "junction");
+  await fs.symlink(path.join(f.root, "projects/stranger"), path.join(project, "jump"), "junction");
+  await fs.link(path.join(f.root, "projects/stranger/fact.md"), path.join(project, "hard.md"));
+  const run = (...args) => f.run(["search", word, f.work, ...args]);
+  const paths = async (...args) => (await run(...args)).matches.map(hit => hit.path);
+  assert.deepEqual(await paths(), [rel(branchNote), "global/fact.md"]);
+  const archive = "projects/" + slot + "/archive/old.md";
+  const imported = "projects/" + slot + "/claude-import/notes/import.md";
+  assert.deepEqual(await paths("--include-archive"), [archive, rel(branchNote), "global/fact.md"]);
+  assert.deepEqual(await paths("--include-claude-import"), [rel(branchNote), imported, "global/fact.md"]);
+  f.git(f.work, "symbolic-ref", "HEAD", "refs/heads/feat/second");
+  const second = (await f.run(["status"])).branchNote;
+  await data(second, word);
+  assert.deepEqual(await paths(), [rel(second), "global/fact.md"]);
+  f.git(f.work, "symbolic-ref", "HEAD", "refs/heads/main");
+  assert.deepEqual(await paths(), ["global/fact.md"]);
+  await data(path.join(f.root, "projects", local, "fact.md"), word);
+  const ambiguous = await run("--include-archive", "--include-claude-import");
+  assert.equal(ambiguous.state, "ambiguous");
+  assert.deepEqual(ambiguous.matches.map(hit => hit.path), ["global/fact.md"]);
+  assert.equal(await fs.stat(path.join(f.root, "registry.json")).catch(() => null), null);
+});
+
+test("store replacement preserves errors and retries only brief Windows locks", async (t) => {
+  const f = await fixture(t);
+  const note = { scope: "global", card: "fact.md", title: "Fact",
+    expected: "new", content: "original card", summary: "original link" };
+  await f.run(["save"], note);
+  const index = path.join(f.root, "global/MEMORY.md"), trace = path.join(f.base, "attempts");
+  const shim = path.join(f.base, "rename.cjs");
+  await data(shim, [
+    "const fs = require('node:fs/promises'), sync = require('node:fs');",
+    "const rename = fs.rename, codes = process.env.LOCK_CODES.split(',');",
+    "let attempts = 0;",
+    "fs.rename = async (from, to) => {",
+    "  if (to === process.env.LOCK_TARGET) {",
+    "    sync.writeFileSync(process.env.ATTEMPTS, String(++attempts));",
+    "    const code = codes.shift();",
+    "    if (code) throw Object.assign(Error(code + ' attempt ' + attempts), {code});",
+    "  }",
+    "  return rename(from, to);",
+    "};",
+  ].join("\n"));
+  const options = (codes, fail) => ({ fail, env: {
+    NODE_OPTIONS: '--require "' + shim.replaceAll("\\", "/") + '"',
+    LOCK_TARGET: index, LOCK_CODES: codes, ATTEMPTS: trace,
+  } });
+  const changed = { ...note, summary: "updated link" };
+  for (const [codes, attempts] of [
+    ["EACCES,EPERM,EBUSY,EACCES", process.platform === "win32" ? "4" : "1"],
+    ["EXDEV", "1"],
+  ]) {
+    const err = await f.run(["save"], changed, options(codes, true));
+    assert.ok(err.includes(codes.split(",")[0] + " attempt 1"), err);
+    assert.equal(await fs.readFile(trace, "utf8"), attempts);
+    assert.match(await fs.readFile(index, "utf8"), /original link/);
+    assert.deepEqual((await fs.readdir(path.dirname(index))).sort(), ["MEMORY.md", "fact.md"]);
+  }
+  if (process.platform === "win32") {
+    await f.run(["save"], changed, options("EPERM,EACCES,EBUSY", false));
+    assert.equal(await fs.readFile(trace, "utf8"), "4");
+    assert.match(await fs.readFile(index, "utf8"), /updated link/);
+  }
+});
+
 function compactHook(f, conversationId, transcriptPath) {
   return (extra = {}, options) =>
     f.run(

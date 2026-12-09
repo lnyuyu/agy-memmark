@@ -232,6 +232,7 @@ test("distribution manifests, versions, CLI commands, and doc links stay aligned
   const expectedCliTable = [
     "status",
     "resolve",
+    "search",
     "save",
     "link",
     "doctor",
@@ -242,7 +243,7 @@ test("distribution manifests, versions, CLI commands, and doc links stay aligned
   assert.deepEqual(tableCommands(readmeZh), expectedCliTable);
   assert.match(readmeEn, /dist\/cli\.mjs snapshot\b/);
   assert.match(readmeZh, /dist\/cli\.mjs snapshot\b/);
-  assert.deepEqual(tableCommands(skill), ["status", "save", "doctor", "link"]);
+  assert.deepEqual(tableCommands(skill), ["status", "search", "save", "doctor", "link"]);
 
   await assertLocalDocLinks(repoRoot, [
     "README.md",

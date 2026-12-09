@@ -20,7 +20,7 @@
 - **Three-layer isolation**: Separates cross-project preferences (`global/`), per-repo decisions (`projects/<slot>/`), and active branch notes (`branches/`) so unrelated repositories never bleed into each other.
 - **Read-only, cache-friendly startup**: `SessionStart` and `snapshot` inject a bounded UTF-8 summary once at conversation start without creating directories, registering aliases, or acquiring locks.
 - **Scoped write gate for Antigravity**: `PreToolUse` auto-approves validated `.md` edits inside `global/` and the active project slot while deferring ordinary workspace files to host policy and blocking unsafe store paths.
-- **Serialized saves & diagnostics**: Built-in `save` (with SHA-256 revision checks and store locking), `doctor` link/orphan verification, `archive` for finished branches, and `import-claude` dry-run migration.
+- **Search and maintenance**. `search` finds decisions by wording. `save` checks the SHA-256 revision under a store lock. `doctor` reports broken links, orphan cards and startup capacity. Use `archive` for finished branches and `import-claude` to preview a migration.
 
 ## Quick Start
 
@@ -189,11 +189,31 @@ All subcommands run via `node dist/cli.mjs <command>`:
 | --- | --- |
 | `status [workspace]` | Effective settings, resolved identity, and absolute `globalIndex`, `projectIndex`, `branchNote` paths (`null` when unavailable). |
 | `resolve [workspace]` | Identity evidence, candidate slots, and resolved slot (conflicts suppress project context). |
+| `search QUERY [workspace]` | Find matching Markdown lines in the current project and global memory. Quote multi-word queries. |
 | `save [workspace]` | Read a JSON payload from `stdin`, verify `expected` revision, write card + index, and bind project identity under the store lock. |
 | `link SLOT [workspace]` | Explicitly bind a workspace to an existing materialized slot, keeping its slot name. |
 | `doctor` | Verify local index links, orphaned cards, `registry.json`, and lock state (advisory `wikiWarnings` and topic-card `metadataWarnings`). |
 | `archive BRANCH [workspace]` | Move a finished branch note into `projects/<slot>/archive/` and update indexes. |
 | `import-claude --from DIR --workspace DIR [--apply]` | Preview (or `--apply`) importing private Claude Code Markdown notes into `projects/<slot>/claude-import/notes/`. |
+
+### Finding a decision
+
+```sh
+node dist/cli.mjs search "offline cache" "/absolute/project" --limit 5
+```
+
+Each match has a store-relative `path`, a one-based `line`, and up to 240 UTF-8 bytes of `snippet` around the match. Literal phrases rank first, followed by lines containing every query word in any order. A note with the words spread across lines gets one `acrossLines` hit at the first query word. Index entries are matched line by line. Matching ignores case and each group shows project results before global results. The default limit is 20, with a maximum of 50. `total` counts hits before the limit.
+
+Search includes the current branch note. An ambiguous workspace searches global memory only. Use `--include-archive` and `--include-claude-import` independently to include those directories. Search skips filesystem links and reads up to 512 KiB per Markdown file. A nonzero `partialFiles` counts files scanned only in part, and `unreadable` counts entries that could not be inspected.
+
+### Capacity warnings
+
+`save` returns the saved card's revision and a `warnings` array. `doctor` checks topic cards across the store and reports warnings alongside its usual integrity results. From a project workspace it measures the global index, project index, current branch note and headers against **one** startup budget. Other stored projects are checked with their project and global indexes, without an active branch note.
+
+- `snapshot-near-limit` starts at 80% of either the configured byte or line budget. When the startup text exceeds the budget, `snapshot-over-limit` lists the contributing files in `paths` and the files whose rows get cut in `clipped`. A bounded source read appears in `readLimited` and can also produce `snapshot-read-limit`. In that case the figures describe the text available to the renderer. `snapshot-unavailable` identifies a scope whose diagnostic could not be read.
+- `large-card` identifies a topic card over 8 KiB or 200 lines. Shortening its index summary frees startup space. Splitting the card helps when its topics need to be read separately.
+
+Capacity warnings are advisory. They preserve successful saves, `doctor.ok`, exit codes and normal Stop behavior. For a user-requested cleanup, follow the [memory skill](skills/memory/SKILL.md#reviewing-memory-on-request).
 
 ### Atomic `save` Payload
 
@@ -209,6 +229,8 @@ Concurrent writers serialize saves by piping one JSON object to `save` (`expecte
   "content": "---\nname: offline\ndescription: Keep the previous response\ntype: project\n---\nOffline clients need the last successful response.\n"
 }
 ```
+
+On Windows, atomic replacements in the memory store retry `EPERM`, `EACCES` and `EBUSY` after 10, 20 and 40 ms. A persistent lock returns the original filesystem error. Once the lock clears, the same save payload can repair an interrupted index update.
 
 ### Importing Claude Code Project Notes
 

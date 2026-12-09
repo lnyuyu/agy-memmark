@@ -8,8 +8,9 @@ import {
   configFile,
   exists,
   guarded,
-  safeName,
   small,
+  storeRelative,
+  topicScope,
   within,
 } from "./store.js";
 import { direct, entryTarget, privateDir } from "./save.js";
@@ -28,20 +29,6 @@ export type StopPayload = {
   error?: unknown;
 };
 
-export function topicScope(card: string) {
-  const parts = card.split("/");
-  if (parts.some(p => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
-    return;
-  const start = parts[0] === "global" ? 1 : 2;
-  if (start === 2 && (parts[0] !== "projects" || !safeName(parts[1]))) return;
-  const name = parts.at(-1)!;
-  if (parts.length <= start || !/\.md$/i.test(name) || /^MEMORY\.md$/i.test(name))
-    return;
-  if (parts.slice(start, -1).some(p => /^(branches|archive|claude-import)$/i.test(p)))
-    return;
-  return parts.slice(0, start).join("/");
-}
-
 async function cacheDirectory() {
   const home = await fs.realpath(os.homedir());
   const dir = path.join(home, path.relative(os.homedir(), pending));
@@ -51,7 +38,7 @@ async function cacheDirectory() {
 export async function recordCard(id: unknown, root: string, file: string) {
   const key = sessionKey(id);
   if (!key) return;
-  const card = path.relative(root, file).split(path.sep).join("/");
+  const card = storeRelative(root, file);
   if (!topicScope(card)) return;
   const dir = await cacheDirectory();
   if (within(root, dir) || within(dir, root)) return;

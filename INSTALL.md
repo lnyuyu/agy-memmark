@@ -38,8 +38,8 @@ Run these read-only checks against the installed CLI (`<installed-dir>/dist/cli.
    - Run `node "<installed-dir>/dist/cli.mjs" status "<workspace>"` (pass an active project directory if the user is inside one; otherwise omit `<workspace>`).
    - Confirm `root` (effective `storeRoot`), `autoApprove`, and resolved index paths.
 2. **Check 2: Memory store health (`doctor`)**
-   - Run `node "<installed-dir>/dist/cli.mjs" doctor`.
-   - Report `ok`, broken links/orphans (`errors`, `orphans`), and advisory warnings (`wikiWarnings`, `metadataWarnings`).
+   - Run `node "<installed-dir>/dist/cli.mjs" doctor` from the project workspace to include its current branch in the capacity check.
+   - Report `ok`, broken links/orphans (`errors`, `orphans`), and advisory warnings (`warnings`, `wikiWarnings`, `metadataWarnings`). Capacity warnings alone leave the store healthy.
    - Note: on a brand-new machine with no memory directory yet, an empty healthy store (`files: 0`, `ok: true`) is expected—the default `~/.gemini/memory` directory is created on the first authorized save.
 3. **Check 3: Antigravity UI activation (required)**
    - Installing copies plugin files into `~/.gemini/config/plugins/agy-memmark`, which still must be enabled in Antigravity's UI.

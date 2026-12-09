@@ -20,7 +20,7 @@
 - **三层清晰隔离**：按全局偏好（`global/`）、单项目决定（`projects/<slot>/`）与当前分支便签（`branches/`）分层存放，不同仓库互不串味。
 - **启动零副作用只读快照**：`SessionStart` 与 `snapshot` 仅在开局注入一次裁剪后的 UTF-8 摘要，不建空目录、不改注册表、不抢写锁，尽量保持稳定提示前缀以利缓存命中。
 - **跨工作区精准放行闸门**：`PreToolUse` 仅对允许范围内（`global/` 与当前绑定项目槽位）合规的 `.md` 原生读写返回自动放行；普通工作区文件交回宿主默认策略，受控树内的越界路径直接拦截。
-- **并发原子写与巡检工具**：内置带 SHA-256 修订校验与目录锁的 `save`、孤卡与断链巡检 `doctor`、分支归档 `archive`，以及支持先预览后落盘的 `import-claude`。
+- **搜索与维护**。`search` 能凭记得的几个词找回决定。`save` 在目录锁下校验卡片的 SHA-256 修订值，`doctor` 检查断链、孤卡和启动容量。`archive` 可归档已完结分支，`import-claude` 可预览迁移内容。
 
 ## 快速安装
 
@@ -189,11 +189,31 @@ try {
 | --- | --- |
 | `status [workspace]` | 查看生效配置、身份依据及 `globalIndex`、`projectIndex`、`branchNote` 绝对路径（不可用为 `null`）。 |
 | `resolve [workspace]` | 查看项目槽位、身份证据与候选列表；归属冲突时自动暂停项目上下文。 |
+| `search QUERY [workspace]` | 在当前项目和全局记忆中查找匹配的 Markdown 行。多词查询用引号括起来。 |
 | `save [workspace]` | 从 `stdin` 读取 JSON，在同一把目录锁下校验修订、写入卡片与索引并登记项目绑定。 |
 | `link SLOT [workspace]` | 将工作区显式绑定到已存在的项目槽位并沿用其名称。 |
 | `doctor` | 巡检索引断链、孤立卡片、`registry.json` 与残留锁（双链 `wikiWarnings` 与老卡缺卡头 `metadataWarnings` 单独提示警告）。 |
 | `archive BRANCH [workspace]` | 将已完结分支便签移入 `projects/<slot>/archive/` 并同步更新索引。 |
 | `import-claude --from DIR --workspace DIR [--apply]` | 预览（加 `--apply` 正式执行）将私人 Claude Code 项目记忆导入 `projects/<slot>/claude-import/notes/`。 |
+
+### 找回一个决定
+
+```sh
+node dist/cli.mjs search "离线 缓存" "/项目绝对路径" --limit 5
+```
+
+每条结果给出相对于记忆库根目录的 `path`、从 1 开始的 `line`，以及命中附近最多 240 个 UTF-8 字节的 `snippet`。完整短语排在最前，其次是同一行含有全部查询词的结果。若查询词分散在同一张卡的几行里，返回一条带 `acrossLines` 的结果，定位到第一个查询词。索引按行匹配。搜索忽略大小写，每组先显示项目结果，再显示全局结果。默认返回 20 条，最多可取 50 条。`total` 是应用条数限制前的命中总数。
+
+搜索包含当前分支便签。项目归属有歧义时只搜全局。归档和导入目录分别用 `--include-archive` 和 `--include-claude-import` 纳入。搜索会跳过文件系统链接，每个 Markdown 文件最多读取前 512 KiB。`partialFiles` 表示只扫描了部分内容的文件数，`unreadable` 表示无法检查的条目数。
+
+### 容量提醒
+
+`save` 返回已保存卡片的修订值和 `warnings` 数组。`doctor` 巡检全库主题卡，并在原有完整性检查结果中附上容量提醒。从项目工作区运行时，全局索引、项目索引、当前分支便签和快照标题共用**同一份**启动预算。巡检其他已存项目时，按其项目索引与全局索引合计，不计活动分支便签。
+
+- 字节数或行数达到对应预算的 80% 时返回 `snapshot-near-limit`，超过预算时返回 `snapshot-over-limit`。`paths` 列出参与计算的文件，`clipped` 指出哪些文件的内容会在启动时被裁掉。源文件触及读取上限时会列入 `readLimited`，也可能单独给出 `snapshot-read-limit`。此时数值只描述渲染器实际读到的文本。`snapshot-unavailable` 指出本次无法检查的范围。
+- 单张主题卡超过 8 KiB 或 200 行时，返回 `large-card`。缩短索引摘要可以腾出启动空间。卡片内容包含多个独立主题时，可以拆卡以便分别读取。
+
+容量提醒仅供参考。保存成功状态、`doctor.ok`、退出码和 Stop 行为沿用原有语义。主动要求整理时，参见[记忆技能的整理流程](skills/memory/SKILL.md#reviewing-memory-on-request)。
 
 ### 并发安全保存（`save`）
 
@@ -209,6 +229,8 @@ try {
   "content": "---\nname: offline\ndescription: 保留上次响应\ntype: project\n---\n离线客户仍须读取最近一次成功响应。\n"
 }
 ```
+
+在 Windows 上原子替换记忆库文件时，遇到 `EPERM`、`EACCES` 或 `EBUSY` 最多重试三次，依次等待 10、20、40 毫秒。持续占用会返回原始文件系统错误。占用解除后，用同一份保存内容重试即可补上中断的索引更新。
 
 ### 从 Claude Code 导入历史记忆
 

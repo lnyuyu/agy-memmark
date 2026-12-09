@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   code,
   exists,
@@ -180,6 +181,23 @@ export async function locked<T>(
     await fs.rmdir(lock);
   }
 }
+async function renameReplacement(tmp: string, file: string) {
+  const waits = [10, 20, 40];
+  let firstError: unknown;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.rename(tmp, file);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code(error) ?? ""))
+        throw error;
+      firstError ??= error;
+      if (attempt === waits.length) throw firstError;
+      await delay(waits[attempt]);
+    }
+  }
+}
+
 export async function replace(
   file: string,
   data: string | Buffer,
@@ -206,10 +224,13 @@ export async function replace(
           throw error;
         await fs.copyFile(tmp, file, fs.constants.COPYFILE_EXCL);
       }
-    } else await fs.rename(tmp, file);
-  } finally {
-    await fs.rm(tmp, { force: true });
+    } else await renameReplacement(tmp, file);
+  } catch (error) {
+    // A locked temp file must not mask the original write error.
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
   }
+  await fs.rm(tmp, { force: true });
 }
 export async function register(
   root: string,

@@ -1,5 +1,5 @@
 // src/cli.ts
-import path11 from "node:path";
+import path12 from "node:path";
 import { parseArgs } from "node:util";
 
 // src/store.ts
@@ -26,10 +26,15 @@ function within(base, file) {
 function absoluteFile(file) {
   return process.platform === "win32" ? /^(?:[a-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/][^\\/]+)/i.test(file) : path.isAbsolute(file);
 }
-async function small(file, limit = 512 * 1024) {
-  const handle2 = await fs.open(file, "r");
+var smallFileLimit = 512 * 1024;
+async function small(file, limit = smallFileLimit, expected) {
+  const flags = expected ? fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0) : "r";
+  const handle2 = await fs.open(file, flags);
   try {
-    if (!(await handle2.stat()).isFile()) throw Error("Expected regular file");
+    const stat = await handle2.stat();
+    if (!stat.isFile()) throw Error("Expected regular file");
+    if (expected && (stat.nlink !== 1 || stat.dev !== expected.dev || stat.ino !== expected.ino))
+      throw Error("File changed during scan");
     const b = Buffer.alloc(limit + 1);
     let length = 0;
     while (length < b.length) {
@@ -42,10 +47,9 @@ async function small(file, limit = 512 * 1024) {
       if (!bytesRead) break;
       length += bytesRead;
     }
-    return {
-      text: b.toString("utf8", 0, Math.min(length, limit)).replace(/^\uFEFF/, ""),
-      more: length > limit
-    };
+    const more = length > limit;
+    const text = new TextDecoder().decode(b.subarray(0, Math.min(length, limit)), { stream: more });
+    return { text, more };
   } finally {
     await handle2.close();
   }
@@ -165,11 +169,28 @@ function projectDir(root, slot) {
   if (!safeName(slot)) throw Error("Invalid project slot");
   return path.join(root, "projects", slot);
 }
+function storeRelative(root, file) {
+  return path.relative(root, file).split(path.sep).join("/");
+}
+function topicScope(card) {
+  const parts = card.split("/");
+  if (parts.some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
+    return;
+  const start = parts[0] === "global" ? 1 : 2;
+  if (start === 2 && (parts[0] !== "projects" || !safeName(parts[1]))) return;
+  const name = parts.at(-1);
+  if (parts.length <= start || !/\.md$/i.test(name) || /^MEMORY\.md$/i.test(name))
+    return;
+  if (parts.slice(start, -1).some((p) => /^(branches|archive|claude-import)$/i.test(p)))
+    return;
+  return parts.slice(0, start).join("/");
+}
 
 // src/registry.ts
 import fs3 from "node:fs/promises";
 import path3 from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 
 // src/identity.ts
 import fs2 from "node:fs/promises";
@@ -494,6 +515,22 @@ async function locked(root, work, onBusy) {
     await fs3.rmdir(lock);
   }
 }
+async function renameReplacement(tmp, file) {
+  const waits = [10, 20, 40];
+  let firstError;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs3.rename(tmp, file);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code(error) ?? ""))
+        throw error;
+      firstError ??= error;
+      if (attempt === waits.length) throw firstError;
+      await delay(waits[attempt]);
+    }
+  }
+}
 async function replace(file, data, exclusive = false) {
   const tmp = file + "." + randomUUID() + ".tmp";
   const handle2 = await fs3.open(tmp, "wx", 384);
@@ -514,10 +551,13 @@ async function replace(file, data, exclusive = false) {
           throw error;
         await fs3.copyFile(tmp, file, fs3.constants.COPYFILE_EXCL);
       }
-    } else await fs3.rename(tmp, file);
-  } finally {
-    await fs3.rm(tmp, { force: true });
+    } else await renameReplacement(tmp, file);
+  } catch (error) {
+    await fs3.rm(tmp, { force: true }).catch(() => {
+    });
+    throw error;
   }
+  await fs3.rm(tmp, { force: true });
 }
 async function register(root, initial, explicit) {
   const id = initial.identity;
@@ -558,100 +598,13 @@ import fs7 from "node:fs/promises";
 import path7 from "node:path";
 
 // src/save.ts
-import fs4 from "node:fs/promises";
-import path4 from "node:path";
-import { createHash as createHash2 } from "node:crypto";
-var digest = (data) => createHash2("sha256").update(data).digest("hex");
-var privateDir = (dir) => fs4.mkdir(dir, { recursive: true, mode: 448 });
-async function direct(root, subtree, file) {
-  if (await guarded(root, subtree, file) !== file)
-    throw Error("Writing requires a direct path within the selected scope");
-  return file;
-}
-function entryTarget(line) {
-  return /^\s*[-*]\s+\[(?:\\.|[^\]\\\n])*\]\(([^)\n]+)\)/.exec(line)?.[1];
-}
-async function updateEntry(root, scope, index, href, title, summary, keepExisting = false) {
-  await direct(root, scope, index);
-  const original = await exists(index) ? await fs4.readFile(index, "utf8") : "";
-  const newline = original.includes("\r\n") ? "\r\n" : "\n";
-  const entry = "- [" + title + "](" + href + ") \u2014 " + summary;
-  const rows = original.split(/(?<=\n)/);
-  const matches = rows.filter((line) => entryTarget(line) === href);
-  if (matches.length > 1)
-    throw Error("Duplicate index entries; reconcile before saving");
-  if (matches.length && keepExisting) return;
-  const updated = matches.length ? rows.map(
-    (line) => line === matches[0] ? entry + (line.match(/\r?\n$/)?.[0] ?? "") : line
-  ).join("") : original + (original && !original.endsWith("\n") ? newline : "") + entry + newline;
-  if (updated !== original) await replace(index, updated);
-}
-async function save(root, cwd, input) {
-  const { card, title, summary, content, expected, scope } = input;
-  if (scope !== "project" && scope !== "global")
-    throw Error("Choose project or global scope");
-  if (typeof card !== "string" || !card.endsWith(".md") || !card.slice(0, -3).split("/").every(safeName))
-    throw Error("Use a relative lowercase Markdown card path");
-  if (typeof title !== "string" || !title.trim() || /[\[\]\\\r\n]/.test(title) || typeof summary !== "string" || !summary.trim() || /[\r\n]/.test(summary) || typeof content !== "string" || !content.trim() || typeof expected !== "string" || !/^(?:new|[a-f0-9]{64})$/.test(expected))
-    throw Error(
-      "Expected a title, one-line summary, Markdown content and previous SHA-256 or new"
-    );
-  if (card.split("/").some((part) => part.toLowerCase() === "memory.md"))
-    throw Error("Choose a card, not an index");
-  await privateDir(root);
-  return locked(root, async () => {
-    const r = scope === "project" ? await resolve(root, cwd) : null;
-    if (scope === "project" && !r?.slot) throw Error("No unique project slot");
-    const dir = r ? projectDir(root, r.slot) : path4.join(root, "global");
-    const file = await direct(root, dir, path4.join(dir, ...card.split("/")));
-    const current = await exists(file) ? digest(await fs4.readFile(file)) : "new";
-    const revision = digest(content);
-    if (current !== expected && current !== revision)
-      throw Error("Card changed; reread before retrying");
-    await privateDir(path4.dirname(file));
-    if (current !== revision) await replace(file, content, current === "new");
-    let folder2 = path4.dirname(file);
-    await updateEntry(
-      root,
-      dir,
-      path4.join(folder2, "MEMORY.md"),
-      path4.basename(file),
-      title,
-      summary
-    );
-    while (folder2 !== dir) {
-      const parent = path4.dirname(folder2);
-      const name = path4.basename(folder2);
-      const parentIndex = path4.join(parent, "MEMORY.md");
-      await ensureFolderEntry(root, dir, parentIndex, name, name + " notes.");
-      folder2 = parent;
-    }
-    if (r?.identity)
-      await recordIdentity(root, await readRegistry(root), r.slot, r.identity);
-    return { file, revision };
-  });
-}
-async function ensureFolderEntry(root, dir, index, folder2, summary) {
-  await updateEntry(
-    root,
-    dir,
-    index,
-    folder2 + "/MEMORY.md",
-    folder2,
-    summary,
-    true
-  );
-}
-
-// src/audit.ts
-import fs6 from "node:fs/promises";
-import os3 from "node:os";
-import path6 from "node:path";
-import { createHash as createHash3, randomUUID as randomUUID2 } from "node:crypto";
-
-// src/render.ts
 import fs5 from "node:fs/promises";
 import path5 from "node:path";
+import { createHash as createHash2 } from "node:crypto";
+
+// src/render.ts
+import fs4 from "node:fs/promises";
+import path4 from "node:path";
 var leadingFrontmatter = /^---[ \t]*\r?\n((?:[^\n]*\n)*?)(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
 function stripComments(source) {
   if (!source.includes("<!--")) return source;
@@ -702,21 +655,25 @@ function stripComments(source) {
 }
 var marker = "[\u2026 see file]";
 var byteCost = (line) => Buffer.byteLength(line) + 1;
-function fitSections(blocks, c) {
-  const sizes = blocks.map(
-    (rows) => rows.reduce((sum, row) => sum + byteCost(row), 0)
-  );
+function sectionBytes(rows) {
+  return rows.reduce((sum, row) => sum + byteCost(row), 0);
+}
+function fitSections(blocks, c, onClip) {
+  const sizes = blocks.map(({ rows }) => sectionBytes(rows));
   let bytes = c.bytes + 1, lines = c.lines;
   const result = [];
-  for (const [i, rows] of blocks.entries()) {
+  for (const [i, { rows, file }] of blocks.entries()) {
     const count = blocks.length - i;
     const byteShare = Math.floor(bytes / count), lineShare = Math.floor(lines / count);
     if (byteShare < byteCost(marker) || lineShare < 1) {
+      if (onClip) {
+        for (const section of blocks.slice(i)) if (section.file) onClip(section.file);
+      }
       if (bytes >= byteCost(marker) && lines > 0) result.push(marker);
       break;
     }
     const available = bytes - sizes.slice(i + 1).reduce((sum, n) => sum + Math.min(n, byteShare), 0);
-    const room = lines - blocks.slice(i + 1).reduce((sum, b) => sum + Math.min(b.length, lineShare), 0);
+    const room = lines - blocks.slice(i + 1).reduce((sum, b) => sum + Math.min(b.rows.length, lineShare), 0);
     const clipped = sizes[i] > available || rows.length > room;
     let used = 0, added = 0;
     for (const row of rows) {
@@ -728,6 +685,7 @@ function fitSections(blocks, c) {
       added++;
     }
     if (clipped) {
+      if (file) onClip?.(file);
       result.push(marker);
       used += byteCost(marker);
       added++;
@@ -738,29 +696,29 @@ function fitSections(blocks, c) {
   return result.join("\n");
 }
 function memoryPaths(c, r) {
-  const g = path5.join(c.root, "global"), p = r.slot ? projectDir(c.root, r.slot) : "";
+  const g = path4.join(c.root, "global"), p = r.slot ? projectDir(c.root, r.slot) : "";
   const branch = r.identity?.branch;
-  const note = p && branch && !["main", "master"].includes(branch) ? path5.join(p, "branches", branchFile(branch)) : "";
+  const note = p && branch && !["main", "master"].includes(branch) ? path4.join(p, "branches", branchFile(branch)) : "";
   return {
-    globalIndex: path5.join(g, "MEMORY.md"),
-    projectIndex: p ? path5.join(p, "MEMORY.md") : null,
+    globalIndex: path4.join(g, "MEMORY.md"),
+    projectIndex: p ? path4.join(p, "MEMORY.md") : null,
     branchNote: note || null
   };
 }
-async function render(c, r) {
+async function snapshotSections(c, r) {
   const { globalIndex, projectIndex, branchNote } = memoryPaths(c, r);
-  const g = path5.dirname(globalIndex);
-  const p = projectIndex ? path5.dirname(projectIndex) : "";
+  const g = path4.dirname(globalIndex);
+  const p = projectIndex ? path4.dirname(projectIndex) : "";
   const note = branchNote ?? "";
   const header = [
     "[agy-memmark] " + r.state,
-    "global index: " + path5.join(g, "MEMORY.md")
+    "global index: " + path4.join(g, "MEMORY.md")
   ];
-  if (p) header.push("project index: " + path5.join(p, "MEMORY.md"));
+  if (p) header.push("project index: " + path4.join(p, "MEMORY.md"));
   if (r.state === "ambiguous")
     header.push("Project identity conflict; global memory only.");
   if (note) header.push("Branch note: " + note);
-  const blocks = [header];
+  const blocks = [{ rows: header }];
   async function section(label2, dir, file) {
     const actual = await guarded(c.root, dir, file);
     if (!await exists(actual)) return;
@@ -770,14 +728,14 @@ async function render(c, r) {
     const body = data.more && /^---[ \t]*\r?\n/.test(source) && !leadingFrontmatter.test(source) ? "" : source.replace(leadingFrontmatter, "");
     const rows = stripComments(body).split(/\r?\n/).filter((line) => line.trim());
     if (data.more) rows.push(marker);
-    if (rows.length) blocks.push([label2, ...rows]);
+    if (rows.length) blocks.push({ rows: [label2, ...rows], file, readLimited: data.more });
   }
   if (p) {
-    const dir = await guarded(c.root, p, path5.join(p, "branches"));
+    const dir = await guarded(c.root, p, path4.join(p, "branches"));
     if (await exists(dir)) {
       const names = [];
-      for await (const item of await fs5.opendir(dir)) {
-        if (item.isFile() && item.name !== path5.basename(note) && item.name !== "MEMORY.md" && /\.md$/.test(item.name) && !/[\r\n]/.test(item.name))
+      for await (const item of await fs4.opendir(dir)) {
+        if (item.isFile() && item.name !== path4.basename(note) && item.name !== "MEMORY.md" && /\.md$/.test(item.name) && !/[\r\n]/.test(item.name))
           names.push(item.name);
         if (names.length > 256) break;
       }
@@ -799,33 +757,179 @@ async function render(c, r) {
     await section(
       "Project links (relative to project index)",
       p,
-      path5.join(p, "MEMORY.md")
+      path4.join(p, "MEMORY.md")
     );
   await section(
     "Global links (relative to global index)",
     g,
-    path5.join(g, "MEMORY.md")
+    path4.join(g, "MEMORY.md")
   );
+  return blocks;
+}
+async function render(c, r) {
+  const blocks = await snapshotSections(c, r);
   return blocks.length > 1 ? fitSections(blocks, c) : "";
 }
 
+// src/capacity.ts
+var cardBytes = 8 * 1024;
+var cardLines = 200;
+function largeCard(path13, text, bytes, complete = true) {
+  const lines = complete ? text.split(/\r\n|[\r\n]/).length - Number(!text || /[\r\n]$/.test(text)) : null;
+  if (bytes > cardBytes || lines !== null && lines > cardLines)
+    return { kind: "large-card", path: path13, bytes, lines, maxBytes: cardBytes, maxLines: cardLines };
+}
+async function snapshotWarnings(c, cwd, otherSlots = []) {
+  const warnings = [];
+  let current = { state: "global", slot: "", identity: null };
+  try {
+    current = await resolve(c.root, cwd);
+  } catch {
+    warnings.push({ kind: "snapshot-unavailable", scope: "workspace" });
+  }
+  const scopes = [current];
+  for (const slot of otherSlots.sort()) {
+    if (slot !== current.slot) scopes.push({ state: "active", slot, identity: null });
+  }
+  for (const scope of scopes) {
+    const name = scope.slot ? "projects/" + scope.slot : "global";
+    try {
+      const sections = await snapshotSections(c, scope);
+      if (sections.length === 1) continue;
+      const paths = [];
+      const readLimited = [];
+      let bytes = -1, lines = 0;
+      for (const section of sections) {
+        if (section.file) {
+          const file = storeRelative(c.root, section.file);
+          paths.push(file);
+          if (section.readLimited) readLimited.push(file);
+        }
+        lines += section.rows.length;
+        bytes += sectionBytes(section.rows);
+      }
+      const over = bytes > c.bytes || lines > c.lines;
+      if (!over && !readLimited.length && bytes < c.bytes * 0.8 && lines < c.lines * 0.8)
+        continue;
+      let kind = "snapshot-near-limit";
+      if (readLimited.length) kind = "snapshot-read-limit";
+      if (over) kind = "snapshot-over-limit";
+      const clipped = [];
+      if (over) fitSections(sections, c, (file) => clipped.push(storeRelative(c.root, file)));
+      warnings.push({
+        kind,
+        scope: name,
+        paths,
+        bytes,
+        lines,
+        maxBytes: c.bytes,
+        maxLines: c.lines,
+        ...over && { clipped },
+        ...readLimited.length > 0 && { readLimited }
+      });
+    } catch {
+      warnings.push({ kind: "snapshot-unavailable", scope: name });
+    }
+  }
+  return warnings;
+}
+
+// src/save.ts
+var digest = (data) => createHash2("sha256").update(data).digest("hex");
+var privateDir = (dir) => fs5.mkdir(dir, { recursive: true, mode: 448 });
+async function direct(root, subtree, file) {
+  if (await guarded(root, subtree, file) !== file)
+    throw Error("Writing requires a direct path within the selected scope");
+  return file;
+}
+function entryTarget(line) {
+  return /^\s*[-*]\s+\[(?:\\.|[^\]\\\n])*\]\(([^)\n]+)\)/.exec(line)?.[1];
+}
+async function updateEntry(root, scope, index, href, title, summary, keepExisting = false) {
+  await direct(root, scope, index);
+  const original = await exists(index) ? await fs5.readFile(index, "utf8") : "";
+  const newline = original.includes("\r\n") ? "\r\n" : "\n";
+  const entry = "- [" + title + "](" + href + ") \u2014 " + summary;
+  const rows = original.split(/(?<=\n)/);
+  const matches = rows.filter((line) => entryTarget(line) === href);
+  if (matches.length > 1)
+    throw Error("Duplicate index entries; reconcile before saving");
+  if (matches.length && keepExisting) return;
+  const updated = matches.length ? rows.map(
+    (line) => line === matches[0] ? entry + (line.match(/\r?\n$/)?.[0] ?? "") : line
+  ).join("") : original + (original && !original.endsWith("\n") ? newline : "") + entry + newline;
+  if (updated !== original) await replace(index, updated);
+}
+async function save(c, cwd, input) {
+  const { root } = c;
+  const { card, title, summary, content, expected, scope } = input;
+  if (scope !== "project" && scope !== "global")
+    throw Error("Choose project or global scope");
+  if (typeof card !== "string" || !card.endsWith(".md") || !card.slice(0, -3).split("/").every(safeName))
+    throw Error("Use a relative lowercase Markdown card path");
+  if (typeof title !== "string" || !title.trim() || /[\[\]\\\r\n]/.test(title) || typeof summary !== "string" || !summary.trim() || /[\r\n]/.test(summary) || typeof content !== "string" || !content.trim() || typeof expected !== "string" || !/^(?:new|[a-f0-9]{64})$/.test(expected))
+    throw Error(
+      "Expected a title, one-line summary, Markdown content and previous SHA-256 or new"
+    );
+  if (card.split("/").some((part) => part.toLowerCase() === "memory.md"))
+    throw Error("Choose a card, not an index");
+  await privateDir(root);
+  const saved = await locked(root, async () => {
+    const r = scope === "project" ? await resolve(root, cwd) : null;
+    if (scope === "project" && !r?.slot) throw Error("No unique project slot");
+    const dir = r ? projectDir(root, r.slot) : path5.join(root, "global");
+    const file = await direct(root, dir, path5.join(dir, ...card.split("/")));
+    const current = await exists(file) ? digest(await fs5.readFile(file)) : "new";
+    const revision = digest(content);
+    if (current !== expected && current !== revision)
+      throw Error("Card changed; reread before retrying");
+    await privateDir(path5.dirname(file));
+    if (current !== revision) await replace(file, content, current === "new");
+    let folder2 = path5.dirname(file);
+    await updateEntry(
+      root,
+      dir,
+      path5.join(folder2, "MEMORY.md"),
+      path5.basename(file),
+      title,
+      summary
+    );
+    while (folder2 !== dir) {
+      const parent = path5.dirname(folder2);
+      const name = path5.basename(folder2);
+      const parentIndex = path5.join(parent, "MEMORY.md");
+      await ensureFolderEntry(root, dir, parentIndex, name, name + " notes.");
+      folder2 = parent;
+    }
+    if (r?.identity)
+      await recordIdentity(root, await readRegistry(root), r.slot, r.identity);
+    return { file, revision };
+  });
+  const rel = storeRelative(root, saved.file);
+  const cardWarning = topicScope(rel) && largeCard(rel, content, Buffer.byteLength(content));
+  const warnings = await snapshotWarnings(c, cwd);
+  return { ...saved, warnings: cardWarning ? [...warnings, cardWarning] : warnings };
+}
+async function ensureFolderEntry(root, dir, index, folder2, summary) {
+  await updateEntry(
+    root,
+    dir,
+    index,
+    folder2 + "/MEMORY.md",
+    folder2,
+    summary,
+    true
+  );
+}
+
 // src/audit.ts
+import fs6 from "node:fs/promises";
+import os3 from "node:os";
+import path6 from "node:path";
+import { createHash as createHash3, randomUUID as randomUUID2 } from "node:crypto";
 var pending = path6.join(path6.dirname(configFile), "pending");
 var hash = (s) => createHash3("sha256").update(s).digest("hex");
 var sessionKey = (id) => typeof id === "string" && id.trim() ? hash(id) : "";
-function topicScope(card) {
-  const parts = card.split("/");
-  if (parts.some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)))
-    return;
-  const start = parts[0] === "global" ? 1 : 2;
-  if (start === 2 && (parts[0] !== "projects" || !safeName(parts[1]))) return;
-  const name = parts.at(-1);
-  if (parts.length <= start || !/\.md$/i.test(name) || /^MEMORY\.md$/i.test(name))
-    return;
-  if (parts.slice(start, -1).some((p) => /^(branches|archive|claude-import)$/i.test(p)))
-    return;
-  return parts.slice(0, start).join("/");
-}
 async function cacheDirectory() {
   const home = await fs6.realpath(os3.homedir());
   const dir = path6.join(home, path6.relative(os3.homedir(), pending));
@@ -834,7 +938,7 @@ async function cacheDirectory() {
 async function recordCard(id, root, file) {
   const key = sessionKey(id);
   if (!key) return;
-  const card = path6.relative(root, file).split(path6.sep).join("/");
+  const card = storeRelative(root, file);
   if (!topicScope(card)) return;
   const dir = await cacheDirectory();
   if (within(root, dir) || within(dir, root)) return;
@@ -1012,8 +1116,10 @@ async function auditStop(p) {
 // src/maintenance.ts
 var indexLink = /(\[(?:\\.|[^\]\\\n])+\]\()(<[^>\n]+>|[^)\n]+)\)/g;
 var linkPath = (href) => href.replace(/^<|>$/g, "").split("#")[0];
-async function doctor(root) {
-  const files = /* @__PURE__ */ new Map(), truncated = /* @__PURE__ */ new Set(), errors = [], wiki = [], metadata = [];
+async function doctor(c, cwd) {
+  const { root } = c;
+  const files = /* @__PURE__ */ new Map(), slots = [], errors = [], wiki = [], metadata = [];
+  const cardWarnings = [];
   const edges = /* @__PURE__ */ new Map(), roots = /* @__PURE__ */ new Set(), stems = /* @__PURE__ */ new Map();
   async function visit(dir, sub) {
     if (!await exists(dir)) return;
@@ -1029,9 +1135,13 @@ async function doctor(root) {
       else if (entry.isFile() && /\.md$/i.test(f)) {
         await guarded(root, sub, f);
         const data = await small(f, 2 * 1024 * 1024);
-        if (data.more) {
-          errors.push("File exceeds doctor limit: " + f);
-          truncated.add(f);
+        if (data.more) errors.push("File exceeds doctor limit: " + f);
+        const rel = storeRelative(root, f);
+        if (topicScope(rel)) {
+          const missing = missingMetadata(data.text, data.more);
+          if (missing.length) metadata.push(rel + " \u2014 " + missing.join(", "));
+          const warning = largeCard(rel, data.text, entry.size, !data.more);
+          if (warning) cardWarnings.push(warning);
         }
         files.set(f, data.text);
         const stem = path7.basename(f, ".md");
@@ -1066,6 +1176,7 @@ async function doctor(root) {
         continue;
       }
       const dir = projectDir(root, entry.name);
+      slots.push(entry.name);
       roots.add(path7.join(dir, "MEMORY.md"));
       await visit(dir, dir);
     }
@@ -1093,11 +1204,6 @@ async function doctor(root) {
         }
       }
     }
-    const rel = path7.relative(root, f).split(path7.sep).join("/");
-    if (topicScope(rel)) {
-      const missing = missingMetadata(body, truncated.has(f));
-      if (missing.length) metadata.push(rel + " \u2014 " + missing.join(", "));
-    }
     for (const m of body.matchAll(/\[\[([^\]\n]+)\]\]/g)) {
       const ref = m[1].split(/[|#]/)[0];
       if (!ref) continue;
@@ -1113,6 +1219,7 @@ async function doctor(root) {
   }
   for (const f of roots) follow(f);
   const orphans = [...files.keys()].filter((f) => !reachable.has(f)).map((f) => path7.relative(root, f));
+  cardWarnings.sort((a, b) => a.path.localeCompare(b.path));
   return {
     ok: !errors.length && !orphans.length,
     files: files.size,
@@ -1120,7 +1227,8 @@ async function doctor(root) {
     errors,
     orphans,
     wikiWarnings: wiki.sort(),
-    metadataWarnings: metadata.sort()
+    metadataWarnings: metadata.sort(),
+    warnings: [...await snapshotWarnings(c, cwd, slots), ...cardWarnings]
   };
 }
 function appendIndexLine(text, line) {
@@ -1414,7 +1522,7 @@ async function isContinuous(t, state) {
   const fp = await computeFingerprints(t.handle, state.offset);
   return fp.headHash === state.headHash && fp.tailHash === state.tailHash;
 }
-var delay = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
+var delay2 = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
 async function retireLock(dir, lock) {
   const st = await exists(lock);
   if (!st?.isDirectory() || Date.now() - st.mtimeMs <= staleLockMs) return;
@@ -1461,7 +1569,7 @@ async function acquireSessionLock(dir, key) {
       if (code(error) !== "EEXIST") return "unavailable";
       await retireLock(dir, lock).catch(() => {
       });
-      await delay(lockRetryMs);
+      await delay2(lockRetryMs);
       if (await safeCacheDirectory() !== dir) return "busy";
       continue;
     }
@@ -1939,9 +2047,121 @@ async function importClaude(root, cwd, from, apply) {
   });
 }
 
+// src/search.ts
+import fs11 from "node:fs/promises";
+import path11 from "node:path";
+var snippetBytes = 240;
+function snippet(line, match, partial) {
+  const data = Buffer.from(line);
+  if (!partial && data.length <= snippetBytes) return line;
+  const at = Buffer.byteLength(line.slice(0, match.index));
+  const before = Math.min(60, Math.max(0, snippetBytes - 6 - Buffer.byteLength(match[0])));
+  const lastStart = data.length - snippetBytes + (partial ? 6 : 3);
+  let start = Math.max(0, Math.min(at - before, lastStart));
+  while ((data[start] & 192) === 128) start++;
+  const room = snippetBytes - (start ? 3 : 0);
+  const suffix = partial || data.length - start > room;
+  let end = Math.min(data.length, start + room - (suffix ? 3 : 0));
+  while ((data[end] & 192) === 128) end--;
+  return (start ? "\u2026" : "") + data.toString("utf8", start, end) + (suffix ? "\u2026" : "");
+}
+async function search(c, cwd, query, options) {
+  query = query.trim();
+  if (!query || Buffer.byteLength(query) > 512)
+    throw Error("Search needs a nonempty query of at most 512 UTF-8 bytes");
+  if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 50)
+    throw Error("Search limit must be an integer from 1 to 50");
+  const literal = (term) => new RegExp(term.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&"), "iu");
+  const phrase = literal(query);
+  const [first, ...rest] = query.split(/\s+/u).map(literal);
+  const phrases = [], multi = [], across = [];
+  let total = 0, partialFiles = 0, unreadable = 0;
+  const r = await resolve(c.root, cwd);
+  const { projectIndex, globalIndex, branchNote } = memoryPaths(c, r);
+  function collect(file, text, more) {
+    if (more) partialFiles++;
+    const relative = storeRelative(c.root, file);
+    const lines = text.split(/\r\n|[\r\n]/);
+    function add2(hits, i, match) {
+      total++;
+      if (hits.length >= options.limit) return;
+      hits.push({
+        path: relative,
+        line: i + 1,
+        snippet: snippet(lines[i], match, more && i === lines.length - 1),
+        ...hits === across && { acrossLines: true }
+      });
+    }
+    const before = total;
+    for (const [i, line] of lines.entries()) {
+      const exact = phrase.exec(line);
+      if (exact) add2(phrases, i, exact);
+      else if (rest.length) {
+        const match = first.exec(line);
+        if (match && rest.every((term) => term.test(line))) add2(multi, i, match);
+      }
+    }
+    if (before === total && rest.length && path11.basename(file).toLowerCase() !== "memory.md" && rest.every((term) => term.test(text))) {
+      const i = lines.findIndex((line) => first.test(line));
+      if (i >= 0) add2(across, i, first.exec(lines[i]));
+    }
+  }
+  async function readCard(scope, file) {
+    try {
+      const st = await exists(file);
+      if (!st?.isFile() || st.nlink !== 1) return;
+      if (await guarded(c.root, scope, file) !== file) return;
+      const { text, more } = await small(file, Math.min(st.size, smallFileLimit), st);
+      return { file, text, more };
+    } catch (error) {
+      if (code(error) !== "ENOENT") unreadable++;
+    }
+  }
+  async function visit(scope, dir) {
+    const name = path11.basename(dir).toLowerCase();
+    if (dir !== scope && name === "archive" && !options.includeArchive) return;
+    if (dir !== scope && name === "claude-import" && !options.includeClaudeImport) return;
+    const files = [], folders = [];
+    try {
+      if (!(await exists(dir))?.isDirectory() || await guarded(c.root, scope, dir) !== dir) return;
+      if (dir !== scope && name === "branches") {
+        if (branchNote && path11.dirname(branchNote) === dir) files.push(branchNote);
+      } else {
+        for (const entry of await fs11.readdir(dir, { withFileTypes: true })) {
+          const file = path11.join(dir, entry.name);
+          if (entry.isDirectory()) folders.push(file);
+          else if (entry.isFile() && /\.md$/i.test(entry.name)) files.push(file);
+        }
+      }
+    } catch (error) {
+      if (code(error) !== "ENOENT") unreadable++;
+      return;
+    }
+    files.sort();
+    for (let i = 0; i < files.length; i += 8) {
+      const batch = await Promise.all(files.slice(i, i + 8).map((file) => readCard(scope, file)));
+      for (const card of batch) if (card) collect(card.file, card.text, card.more);
+    }
+    for (const child of folders.sort()) await visit(scope, child);
+  }
+  if (projectIndex) {
+    const dir = path11.dirname(projectIndex);
+    await visit(dir, dir);
+  }
+  const global = path11.dirname(globalIndex);
+  await visit(global, global);
+  return {
+    state: r.state,
+    matches: [...phrases, ...multi, ...across].slice(0, options.limit),
+    total,
+    partialFiles,
+    unreadable
+  };
+}
+
 // src/cli.ts
 var [cmd, ...args] = process.argv.slice(2);
-var usage = "Usage: snapshot|status|resolve [workspace]; doctor; link SLOT [workspace]; archive BRANCH [workspace]; save [workspace] < JSON; import-claude --from DIR --workspace DIR [--apply]";
+var usage = "Usage: snapshot|status|resolve [workspace]; doctor; search QUERY [workspace] [--limit N] [--include-archive] [--include-claude-import]; link SLOT [workspace]; archive BRANCH [workspace]; save [workspace] < JSON; import-claude --from DIR --workspace DIR [--apply]";
 function positional(min, max) {
   if (args.length < min || args.length > max || args.some((v) => !v.trim() || v.startsWith("-")))
     throw Error(usage);
@@ -1952,7 +2172,7 @@ async function startupText() {
     process.exit(0);
   }, 3500);
   try {
-    const msg = await snapshot(await config(), path11.resolve(args[0] ?? "."));
+    const msg = await snapshot(await config(), path12.resolve(args[0] ?? "."));
     process.stdout.write(msg);
   } catch {
     process.stderr.write(
@@ -1972,6 +2192,24 @@ async function run2() {
     return startupText();
   }
   const c = await config();
+  if (cmd === "search") {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        limit: { type: "string" },
+        "include-archive": { type: "boolean" },
+        "include-claude-import": { type: "boolean" }
+      }
+    });
+    if (!positionals.length || positionals.length > 2 || positionals[1]?.trim() === "")
+      throw Error(usage);
+    return search(c, path12.resolve(positionals[1] ?? "."), positionals[0], {
+      limit: Number(values.limit ?? 20),
+      includeArchive: !!values["include-archive"],
+      includeClaudeImport: !!values["include-claude-import"]
+    });
+  }
   if (cmd === "import-claude") {
     const { values } = parseArgs({
       args,
@@ -1984,24 +2222,24 @@ async function run2() {
     if (!values.from?.trim() || !values.workspace?.trim()) throw Error(usage);
     return importClaude(
       c.root,
-      path11.resolve(values.workspace),
-      path11.resolve(values.from),
+      path12.resolve(values.workspace),
+      path12.resolve(values.from),
       !!values.apply
     );
   }
   if (cmd === "doctor") {
     positional(0, 0);
-    const report = await doctor(c.root);
+    const report = await doctor(c, process.cwd());
     if (!report.ok) process.exitCode = 1;
     return report;
   }
   if (cmd === "link" || cmd === "archive") {
     positional(1, 2);
-    const cwd2 = path11.resolve(args[1] ?? ".");
+    const cwd2 = path12.resolve(args[1] ?? ".");
     return cmd === "link" ? register(c.root, await resolve(c.root, cwd2), args[0]) : archive(c.root, cwd2, args[0]);
   }
   positional(0, 1);
-  const cwd = path11.resolve(args[0] ?? ".");
+  const cwd = path12.resolve(args[0] ?? ".");
   if (cmd === "save") {
     const chunks = [];
     let size = 0;
@@ -2011,7 +2249,7 @@ async function run2() {
       chunks.push(chunk);
     }
     return save(
-      c.root,
+      c,
       cwd,
       JSON.parse(Buffer.concat(chunks).toString("utf8"))
     );
